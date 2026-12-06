@@ -24,7 +24,7 @@ For cases where prompt instructions fail, `agent/tool_guardrails.py` provides a 
 The `ToolCallGuardrailController` is instantiated per turn (state reset by `reset_for_turn()` at turn start) and maintains several counters and windows:
 
 1. **`_exact_failure_counts`** — Maps a `ToolCallSignature` (tool name + SHA-256 of the canonical sorted-JSON args) → failure count. Detects identical repeated calls.
-2. **`_same_tool_failure_counts`** — Maps `tool_name` → failure count. Detects repeated use of the same tool regardless of arguments.
+2. **`_same_tool_failure_sigs`** — Maps `tool_name` → the set of distinct argument signatures that have failed. Detects repeated use of the same tool regardless of arguments.
 3. **`_no_progress`** — Maps signature → `(result_hash, repeat_count)`. Detects idempotent tools returning the same result repeatedly.
 4. **`_progress_since_failure`** — Signature → True once a mutating tool (`write_file`, `patch`, `terminal`, …) or a landed file mutation succeeded since that signature's last failure. A retry after a real edit counts as a *new experiment*, not a replay, and restarts the exact-args streak.
 5. **Stall-guard state** — the identical-call streak (`_identical_streak_*`) and a bounded call history (`_call_history`) used by the cycle detector described below.
@@ -39,10 +39,9 @@ before_call(tool_name, args)
     │
     ├── loop cap reached? (web_search / delegate_task)   → BLOCK (always, even without hard stops)
     │
-    ├── hard_stop_enabled?
-    │   ├── mutating progress since last failure?  → treat count as 0
-    │   ├── exact_count ≥ exact_failure_block_after  → BLOCK
-    │   └── idempotent + same_result ≥ no_progress_block_after  → BLOCK
+    ├── mutating progress since last failure?  → treat exact count as 0
+    ├── exact_count ≥ exact_failure_block_after  → STEER (every platform)
+    ├── idempotent + same_result ≥ no_progress_block_after  → STEER (every platform)
     │
     └── otherwise → ALLOW
 
@@ -51,7 +50,7 @@ after_call(tool_name, args, result, failed=?)
     ├── failed == True
     │   ├── progress since last failure?  → reset the exact-args streak
     │   ├── increment exact_failure_counts
-    │   ├── increment same_tool_failure_counts
+    │   ├── record the signature in same_tool_failure_sigs
     │   ├── hard_stop + not failure-tolerant + same_count ≥ same_tool_failure_halt_after  → HALT
     │   ├── warn + exact_count ≥ exact_failure_warn_after  → WARN
     │   └── warn + same_count ≥ same_tool_failure_warn_after  → WARN (tool-specific recovery hint)
@@ -81,25 +80,25 @@ All thresholds live under `tool_loop_guardrails` in `config.yaml`:
 | Key | Default | Meaning |
 |-----|---------|---------|
 | `warnings_enabled` | true | Emit loop warnings |
-| `hard_stop_enabled` | false | Enable circuit-breaker blocking |
+| `hard_stop_enabled` | false | Enable the same-tool-failure turn halt |
 | `warn_after.exact_failure` | 2 | Warn on identical repeated failures |
 | `warn_after.same_tool_failure` | 3 | Warn on same-tool failures |
 | `warn_after.idempotent_no_progress` | 2 | Warn on identical idempotent results |
-| `hard_stop_after.exact_failure` | 5 | Block identical repeated failures |
+| `hard_stop_after.exact_failure` | 5 | Steer away identical repeated failures |
 | `hard_stop_after.same_tool_failure` | 8 | Halt same-tool failures |
-| `hard_stop_after.idempotent_no_progress` | 5 | Block identical idempotent repeats |
+| `hard_stop_after.idempotent_no_progress` | 5 | Steer away identical idempotent repeats |
 | `non_interactive_hard_stop_enabled` | true | On unattended platforms (gateway/cron), enable hard stops even though `hard_stop_enabled` is false — nobody can `/stop` a model that ignores warnings |
 | `loop_caps.max_web_searches` | 50 | Per-turn `web_search` ceiling (0 disables) |
 | `loop_caps.max_subagents` | 50 | Per-turn subagent-spawn ceiling (0 disables) |
 
-Interactive surfaces (`cli`, `tui`, `desktop`, `acp`, `subagent`, `api_server`) keep the warn-only default: `hard_stop_enabled` is **false** and Hermes warns but never blocks. Users can enable blocking by setting `hard_stop_enabled: true`. Unattended gateway/cron platforms hard-stop by default via `non_interactive_hard_stop_enabled`.
+Interactive surfaces (`cli`, `tui`, `desktop`, `acp`, `subagent`, `api_server`) keep `hard_stop_enabled: false`, so the same-tool-failure turn **halt** is off unless the user enables it. Unattended gateway/cron platforms turn that halt on by default via `non_interactive_hard_stop_enabled`. The identical-call **steer** is different: it fires on every platform. A steer refuses to execute the repeated call and returns a synthetic result to the model, but the turn continues — the iteration budget remains the backstop.
 
 ### Stall Guards: Identical Streaks and Cycles
 
 `observe_call()` adds a second, tool-agnostic detector that watches consecutive identical `(tool, args, result)` triples:
 
 - From the 3rd consecutive identical call (`STALL_GUARD_IDENTICAL_CALL_THRESHOLD`), an observational `[hermes note: …]` is appended to the result. Poller-style tools (`process_manage`, and any `*_get_result` / `*_poll` names) are exempt — an unchanged poll *is* progress.
-- With hard stops enabled, the streak halts at `no_progress_block_after`. This closes a real gap: the no-progress *block* in `before_call` only covers idempotent tools, so a model replaying the same **successful** `terminal` call would otherwise run to the iteration budget.
+- At `no_progress_block_after`, the streak produces a **steer**: the repeat is refused without ending the turn. This closes a real gap — the no-progress steer in `before_call` only covers idempotent tools, so a model replaying the same **successful** `terminal` call would otherwise run to the iteration budget. A separate argument-only replay check in `before_call` steers an identical successful call once the successful streak reaches the same threshold.
 - **Batch-cycle detection** catches repeating multi-call cycles (A,B,A,B,… with identical arguments *and* identical results) up to a period of 4 — a cycle that resets the consecutive streak on every alternation. Cycle laps reuse the same thresholds (notice at 3, halt at `no_progress_block_after`).
 - From the 2nd byte-identical repeat, a result of 512+ characters is replaced by a **reference stub** ("this result is byte-identical to the earlier `tool_name` result this turn"), so deduplication evicts duplicate payload from context without lying about what executed. Stubs can link to the persisted-output path if the original result spilled to disk.
 
@@ -111,7 +110,7 @@ The per-call result hash also normalizes `execute_code` output: that tool's own 
 
 ### Synthetic Results
 
-When a call is `block`ed or `halt`ed, the guardrail synthesizes a fake tool result:
+When a call is `block`ed, `halt`ed, or `steer`ed, the guardrail synthesizes a tool result. A steer is a harness refusal rather than a failure, so it does not feed the failure counters:
 
 ```json
 {
@@ -124,7 +123,7 @@ This synthetic result is injected into the conversation as a `role="tool"` messa
 
 ## 2.3 Destructive Command Approval
 
-Before any tool that could damage the system runs, Hermes checks whether it needs user approval. The approval machinery lives in the `tools/approval*.py` family — `approval.py` (the gate itself), `approval_detection.py` (pure command classification), `approval_smart.py` (the auxiliary-LLM verdict), and `approval_context.py` (config and session-identity contextvars).
+Before any tool that could damage the system runs, Hermes checks whether it needs user approval. The approval machinery lives in the top-level `approval/` package — `gate.py` (the gate itself), `detection/` (pure command classification and pattern tables), `smart.py` (the auxiliary-LLM verdict), and `context.py` (config and session-identity contextvars). Generated compatibility shims keep the old `tools/approval*.py` import paths working.
 
 ### Approval Modes
 
@@ -136,13 +135,13 @@ Set via `approvals.mode` in `config.yaml` (shipped default: `smart`):
 
 Per-invocation bypass without changing config: `hermes --yolo`, the session-scoped gateway `/yolo` toggle, or `export HERMES_YOLO_MODE=1` (snapshotted at import so a mid-session `export` cannot disarm the gate).
 
-Non-interactive surfaces get their own binary modes, defaulting to **deny**: `approvals.cron_mode`, `approvals.single_query_mode`, and `approvals.unattended_mode`. An unattended context with no approval bridge fails closed.
+Non-interactive surfaces get their own binary modes, defaulting to **deny**: `approvals.cron_mode`, `approvals.single_query_mode`, and `approvals.unattended_mode`. An unattended context with no approval bridge fails closed. In group chats, `approvals.approvers` and `approvals.approvers_only` restrict who may answer an approval, slash confirmation, or clarify prompt.
 
 The approval timeout is `approvals.timeout` (default 300 seconds — 60 s proved too tight for Telegram/Discord push notifications a user may not see for minutes), read via `_get_approval_timeout()` and clamped to a platform-safe maximum so a huge value cannot overflow blocking primitives. It applies to all approval paths, including gateway-based approval prompts.
 
 ### What Counts as "Destructive"
 
-`tools/approval_detection.py::detect_dangerous_command()` runs a normalization pass (NFKC, ANSI stripping, quote-aware command-start marking, deobfuscation of spliced command words, Windows path variants) and then matches a variant list against pattern tables:
+`approval/detection/patterns.py::detect_dangerous_command()` runs a normalization pass (NFKC, ANSI stripping, quote-aware command-start marking, deobfuscation of spliced command words, Windows path variants) and then matches a variant list against pattern tables:
 
 **Dangerous patterns (prompt for approval)** — recursive deletes in root paths (including GNU `rm`'s flags-after-operands spelling), `git reset --hard`-class operations, pipe-to-shell (`curl … | bash/zsh/ksh/dash`, `iwr | iex`), Windows `del`/`rd`/`Remove-Item` recursive forms, PowerShell encoded commands, `sed -i`/`cp`/`mv` into SSH, shell-rc, and credential paths, and **credential exfiltration shapes**: `curl`/`wget` upload flags (`-d`, `--data`, `--form`, `--upload-file`, …) carrying a secret-named variable or credential file, a credential file piped into an upload, and cloud instance-metadata (IMDS) endpoint access — on a cloud VM those serve live IAM credentials to any local process.
 
@@ -156,7 +155,7 @@ Two more layers complete the sweep: an invisible/bidirectional Unicode control c
 
 ### Smart Approval
 
-In `smart` mode (the default), a lightweight auxiliary-LLM call (`tools/approval_smart.py`) evaluates the command against a security-reviewer system prompt that explicitly frames the command text as *untrusted input* — embedded instructions inside the command must be ignored and only the actual shell operations evaluated. The rubric:
+In `smart` mode (the default), a lightweight auxiliary-LLM call (`approval/smart.py`) evaluates the command against a security-reviewer system prompt that explicitly frames the command text as *untrusted input* — embedded instructions inside the command must be ignored and only the actual shell operations evaluated. The rubric:
 
 - **APPROVE** — clearly safe (benign script execution, safe file operations, dev tools, package installs, git operations).
 - **DENY** — could genuinely damage the system (recursive delete of important paths, overwriting system files, fork bombs, wiping disks, dropping databases).
@@ -211,7 +210,7 @@ File-mutation safety is layered across two modules.
 
 ### Skill Security Scanning
 
-`tools/skills_guard.py` provides security scanning of skill content before execution. Scan results are cached via `scan_skill_cached()`, keyed on `content_hash()` — a SHA-256 digest over relative file paths and exact file bytes. A `SCANNER_VERSION` constant (currently `skills-guard-v8`) is included in the cache key, ensuring any update to the scanner logic invalidates stale entries. The `ScanResult` dataclass carries a `scan_provenance` field recording the scanner version and content hash used, so cached results are verifiably bound to the exact content and scanner version that produced them. Scan findings drive `should_allow_install()` and trust-level verdicts per source; the bundled third-party `tirith` binary scanner that once ran alongside this pattern scanner was removed from core (fail-open by default, high false-positive rate, and it never saw writes, `execute_code`, or the browser).
+`tools/skills_guard.py` provides security scanning of skill content before execution. Scan results are cached via `scan_skill_cached()`, keyed on `content_hash()` — a SHA-256 digest over relative file paths and exact file bytes. A `SCANNER_VERSION` constant (currently `skills-guard-v17`) is included in the cache key, ensuring any update to the scanner logic invalidates stale entries. The `ScanResult` dataclass carries a `scan_provenance` field recording the scanner version and content hash used, so cached results are verifiably bound to the exact content and scanner version that produced them. Scan findings drive `should_allow_install()` and trust-level verdicts per source; the bundled third-party `tirith` binary scanner that once ran alongside this pattern scanner was removed from core (fail-open by default, high false-positive rate, and it never saw writes, `execute_code`, or the browser).
 
 ## 2.6 Message Sanitization
 
@@ -232,7 +231,7 @@ File-mutation safety is layered across two modules.
 
 ## 2.8 Error Classification & Recovery
 
-`agent/error_classifier.py` categorizes API errors into `FailoverReason` enums (29 values):
+`agent/error_classifier.py` categorizes API errors into `FailoverReason` enums (33 values):
 
 - `auth` — Transient auth (401/403) — refresh/rotate credentials.
 - `auth_permanent` — Auth failed after refresh — abort.
@@ -240,6 +239,7 @@ File-mutation safety is layered across two modules.
 - `rate_limit` — 429 or quota-based throttling — backoff then rotate.
 - `upstream_rate_limit` — Upstream model rate-limited (aggregator 429) — fallback to different model, not credential rotation.
 - `upstream_blocked` — 403 from a WAF/CDN/proxy in front of the provider — key is healthy, fallback.
+- `region_blocked` — Provider region/territory policy rejected the request; another provider can serve it.
 - `overloaded` — 503/529 — provider overloaded, backoff.
 - `server_error` — 500/502 — internal server error, retry.
 - `timeout` — Connection/read timeout — rebuild client + retry.
@@ -250,6 +250,8 @@ File-mutation safety is layered across two modules.
 - `image_corrupt` — Provider can't decode image bytes — strip and retry (shrinking won't help).
 - `model_not_found` — 404 or invalid model (including a retired free-route 404) — fallback to different model.
 - `provider_policy_blocked` — Aggregator blocked the only endpoint due to data/privacy policy.
+- `data_policy_denied` — The context contains a connector result requiring a no-training model and none serves it.
+- `guardrail_blocked` — Provider-side prompt-injection guardrails (for example OpenRouter Guardrails) rejected the payload.
 - `content_policy_blocked` — Provider safety filter rejected this prompt — deterministic, don't retry unchanged.
 - `model_entitlement` — This account cannot use the requested model — rotate credential (model-scoped), else fall back.
 - `incomplete_response` — Codex/Responses turn stuck emitting reasoning only after replay + nudge — hand to a different provider.
@@ -258,6 +260,7 @@ File-mutation safety is layered across two modules.
 - `invalid_encrypted_content` — Responses replay blob rejected — strip replay state and retry.
 - `multimodal_tool_content_unsupported` — Provider rejected list-type content in tool messages — downgrade to text and retry.
 - `reasoning_mandatory` — Route rejects `reasoning: {enabled: false}` — stop sending the disable this session and retry.
+- `reasoning_configuration` — Workspace refused the requested reasoning effort; a configuration change is required.
 - `thinking_signature` — Anthropic thinking block signature invalid.
 - `long_context_tier` — Anthropic "extra usage" tier gate.
 - `oauth_long_context_beta_forbidden` — Anthropic OAuth subscription rejects 1M context beta — disable beta and retry.
@@ -271,17 +274,17 @@ Each classification drives a different recovery strategy in `conversation_loop.p
 | Layer | Mechanism | Enforced By | Override |
 |-------|-----------|-------------|----------|
 | Prompt norms | Execution-discipline blocks, Skill Safety Rule | LLM compliance | none (always shipped) |
-| Tool loop guardrails | Exact/same-tool/no-progress counters, progress resets | `ToolCallGuardrailController` | `hard_stop_enabled: false` (interactive) |
+| Tool loop guardrails | Exact/same-tool/no-progress counters, progress resets, cross-platform steer | `ToolCallGuardrailController` | same-tool turn halt off unless `hard_stop_enabled` |
 | Stall guards | Identical-call streaks, batch cycles, result stubs | `observe_call()` | poller exemption; hard-stop thresholds |
 | Loop caps | Per-turn web_search/subagent ceilings | `before_call()` cap check | `loop_caps.*: 0` disables |
 | Hardline floor | Unconditional blocklist below yolo | `detect_hardline_command()` | none (never bypassable) |
-| Destructive approval | Human, auxiliary guardian LLM, or per-surface mode | `tools/approval*.py` | `approvals.mode: off` or `--yolo` (default: `smart`); `approvals.deny` globs re-block |
+| Destructive approval | Human, auxiliary guardian LLM, or per-surface mode | `approval/` | `approvals.mode: off` or `--yolo` (default: `smart`); `approvals.deny` globs re-block |
 | Secret redaction | Prefix/assignment/URL-credential masking, vault egress sweep | `agent/redact.py` | `security.redact_secrets: false` (warned) |
 | File safety | Credential-path denylist, safe roots, protected-instruction gate, stale-overwrite blocker | `agent/file_safety.py`, `tools/file_tools_write_guards.py` | approval gate is promptable; denylist is not |
 | Skill scanning | Attestation-bound cache, pattern matching | `tools/skills_guard.py` | `SCANNER_VERSION` invalidation |
 | Message sanitization | Surrogate replacement, control-char escaping, structure repair | `agent/message_sanitization.py` | none (always active) |
 | TLS verification | Platform trust store via truststore, CA bundle union | `agent/ssl_verify.py` | `ssl_verify: false` (warned, dev-only) |
-| Error classification | 29 `FailoverReason` values driving recovery | `agent/error_classifier.py` | per-error retry/fallback config |
+| Error classification | 33 `FailoverReason` values driving recovery | `agent/error_classifier.py` | per-error retry/fallback config |
 
 ## 2.10 Guardrail Interaction Diagram
 

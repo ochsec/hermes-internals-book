@@ -25,4 +25,4 @@ This book covers only the **agent loop system** — how Hermes thinks, acts, del
 ## Source Reference
 
 All descriptions are derived from the Hermes Agent source code
-(`NousResearch/hermes-agent`, commit `65bc6727b4`, 2026-10-06).
+(`NousResearch/hermes-agent`, commit `2420bc3da6`, 2026-12-05).

@@ -2,7 +2,7 @@
 
 Hermes remembers in three layers: a fast, curated, file-backed **core memory** that rides in the system prompt; a durable **session store** indexed by SQLite FTS5 that the agent can search at zero LLM cost; and an optional **pluggable external memory backend** that trades speed for cross-service persistence. All three are coordinated by a single orchestrator, the `MemoryManager`, so that the agent never pays for more than one memory tax per turn.
 
-> A note on the source layout: as the session store grew, `hermes_state.py` was decomposed into a facade plus roughly thirty topic modules (`hermes_state_schema.py`, `hermes_state_wal.py`, `hermes_state_readpool.py`, `hermes_state_compression.py`, `hermes_state_sessions.py`, …). `SessionDB` is still the single class agents see — the facade re-assembles it from mixins — but a given behaviour now lives in its own module. This chapter names the owning module where it matters.
+> A note on the source layout: session storage now sits behind a backend-neutral **`persistence/` package** and the `persistence_assembly.open_persistence()` entry point. The SQLite implementation lives under `persistence/sqlite/`, with backend-neutral repository protocols, typed records, and an error taxonomy in `persistence/`. The old `hermes_state.py` facade and its `hermes_state_*` mixin modules have been removed: `hermes_state.py` remains only as a deprecated compatibility shim for external plugins (removal target v0.27.0), while `hermes_state_common.py`, `hermes_state_registry.py`, and `hermes_state_loop_guard.py` retain small compatibility surfaces. New code should open a profile-scoped store handle rather than import `SessionDB`.
 
 > Design principle: *per-conversation prompt caching is sacred.*  Any component that mutates past context, swaps toolsets, or rebuilds the system prompt mid-conversation invalidates the cache and multiplies the user's cost. The memory system therefore **freezes the system-prompt snapshot for the entire session**; mid-session writes land on disk (and in external backends) but do not touch the prompt prefix.
 
@@ -14,8 +14,8 @@ Hermes remembers in three layers: a fast, curated, file-backed **core memory** t
 ┌─────────────────────────────────────────────────────────────────────────────┐
 │                              AIAgent (run_agent.py)                         │
 │  ┌─────────────────────┐  ┌──────────────────┐  ┌────────────────────────┐ │
-│  │   MemoryStore       │  │   SessionDB      │  │   MemoryManager        │ │
-│  │ (memory_tool_store) │  │ (hermes_state.*) │  │ (agent/memory_manager) │ │
+│  │   MemoryStore       │  │   session store  │  │   MemoryManager        │ │
+│  │ (memory_tool_store) │  │ (persistence/)   │  │ (agent/memory_manager) │ │
 │  │                     │  │                  │  │                        │ │
 │  │  MEMORY.md          │  │  state.db        │  │  builtin provider      │ │
 │  │  USER.md            │  │  FTS5 + trigram  │  │  + 0..1 external       │ │
@@ -37,7 +37,7 @@ The agent interacts with memory through four surfaces:
 | Surface | Lives in | Scope | Cost |
 |---|---|---|---|
 | Core memory (curated notes) | `tools/memory_tool_store.py` — `MemoryStore` | Global, across all sessions | File I/O only |
-| Session storage | `hermes_state*.py` — `SessionDB` (facade + mixin modules) | Per-session messages & metadata | SQLite + FTS5 |
+| Session storage | `persistence/` + `persistence_assembly.py`; SQLite backend in `persistence/sqlite/` | Per-session messages & metadata | SQLite + FTS5 |
 | Session search | `tools/session_search_tool.py` | Cross-session recall | Zero LLM cost |
 | External memory providers | `plugins/memory/<name>/` + user-installed/catalog plugins | Backend-specific persistence | Network/daemon (async) |
 
@@ -54,22 +54,22 @@ These files are read **once** at agent startup, parsed into entries delimited by
 
 ### 2.1 MemoryStore (`tools/memory_tool_store.py`)
 
-`MemoryStore` was split out of `tools/memory_tool.py` (which keeps the tool wrapper, config wiring, and write-approval glue) into `tools/memory_tool_store.py`. It is a small, bounded, file-backed append-only (plus replace/remove) store. Its design priorities are:
+`MemoryStore` was split out of `tools/memory_tool.py` (which keeps the tool wrapper, config wiring, and write-approval glue) into `tools/memory_tool_store.py`. It is a small, bounded, file-backed append-only (plus patch/remove) store. Its design priorities are:
 
 1. **Bounded size** — character limits, not tokens, because character counts are model-independent. Defaults: `2200` chars for `MEMORY.md`, `1375` for `USER.md`; both are configurable per surface.
 2. **Per-target enablement** — each surface can be disabled in config (`memory_enabled`, `user_profile_enabled`); the tool schema is rebuilt so a disabled target is not offered to the model at all.
 3. **Atomic durability** — writes use `tempfile.mkstemp` + `os.replace`, and a cross-process advisory lock (fcntl on Unix, msvcrt on Windows) serialises mutating writers so concurrent Hermes processes (CLI + gateway + Desktop backend) cannot interleave read-modify-write cycles.
 4. **External-drift detection** — because users may append to `MEMORY.md` via the `patch` tool, shell redirection, or a concurrent session, `MemoryStore` detects non-roundtrippable content and refuses the mutation, surfacing a backup path so the operator can reconcile. Layout differences alone (blank lines around `§`, padding) are *not* drift; only content that does not round-trip back to a clean entry list is.
-5. **Security scanning** — every `add`/`replace` is scanned with the shared `tools/threat_patterns.py` library at `"strict"` scope, and load-time entries are also screened so a poisoned on-disk file cannot inject adversarial prompts into the system prompt. Blocked entries are replaced with `[BLOCKED: …]` placeholders in the snapshot but kept in live state so the user can inspect and remove them.
+5. **Security scanning** — every `add`/`patch` is scanned with the shared `approval/threat_patterns.py` library at `"strict"` scope, and load-time entries are also screened so a poisoned on-disk file cannot inject adversarial prompts into the system prompt. Blocked entries are replaced with `[BLOCKED: …]` placeholders in the snapshot but kept in live state so the user can inspect and remove them.
 6. **Consolidation-failure cap** — when the store is at capacity, the model is expected to consolidate (replace + prune) before adding. Failed at-capacity consolidation attempts are counted per turn (reset at each turn boundary); past the cap the store returns a dedicated failure class instead of letting the model spin.
 
 #### Entry lifecycle
 
-Entries are stored as a flat list separated by `\n§\n`. Deduplication (`dict.fromkeys`) runs at load time. The four tool actions are `add`, `replace`, `remove`, and `read`. `replace` and `remove` use substring matching rather than IDs — the model refers to `"old_text"` and the store finds the first entry containing it. When multiple entries match, the tool returns an error with previews so the caller can disambiguate.
+Entries are stored as a flat list separated by `\n§\n`. Deduplication (`dict.fromkeys`) runs at load time. The advertised actions are `add`, `patch`, and `remove`; `action="read"` returns the live entries. `patch` is the targeted-edit operation: it takes `old_text` plus the replacement `content` (or its `new_text` alias) and changes one exact span inside the matching entry. `remove` also uses substring matching — the model refers to `"old_text"` and the store finds the first entry containing it. `replace` remains an internal/legacy operation for staged-approval replay and external callers, but is no longer part of the advertised schema. When multiple entries match, the tool returns an error with previews so the caller can disambiguate.
 
 #### Batch operations
 
-The `apply_batch(target, operations)` method enables multiple `add`/`replace`/`remove` operations in a single atomic call. The tool exposes this via the `operations` array parameter — each item is `{action, content?, old_text?}`. The batch works on a copy and only commits to disk if every operation validates, so a single poisoned op rejects the whole batch without corrupting the file.
+The `apply_batch(target, operations)` method enables multiple `add`/`patch`/`remove` operations in a single atomic call. The tool exposes this via the `operations` array parameter — each item is `{action, content?, old_text?}`. The batch works on a copy and only commits to disk if every operation validates, so a single poisoned op rejects the whole batch without corrupting the file.
 
 #### Snapshot vs. live state
 
@@ -84,13 +84,13 @@ user_entries:   List[str]
 
 `format_for_system_prompt(target)` returns the snapshot, while `memory_tool(action="read")` returns the live state. This split is the caching contract in action.
 
-### 2.2 Tool wiring (`tools/memory_tool.py` → `model_tools.py`)
+### 2.2 Tool wiring (`tools/memory_tool.py` → `tools/calls.py`)
 
 The `memory` tool is one of four *agent-level tools* intercepted before registry dispatch because it needs the agent’s live `MemoryStore` instance. `run_agent.py` injects the store into the tool handler; the tool never instantiates its own store.
 
-#### Write-approval gate (`tools/write_approval.py`)
+#### Write-approval gate (`approval/write_approval.py`)
 
-When `memory.write_approval: true` is set in config, mutating actions (`add`, `replace`, `remove`) are gated:
+When `memory.write_approval: true` is set in config, mutating actions (`add`, `patch`, `remove`) are gated:
 
 - **Interactive CLI** — an inline `approve / deny / stage` prompt blocks the turn.
 - **Gateway / background / script** — the write is *staged* to `$HERMES_HOME/pending/memory/<id>.json` and surfaced via `/memory pending` for later review.
@@ -99,13 +99,13 @@ Staging prevents autonomous runs from silently poisoning memory. When a staged (
 
 ---
 
-## 3. Session Storage: The SQLite State Machine (`hermes_state*.py`)
+## 3. Session Storage: The SQLite State Machine (`persistence/`)
 
-Every message, session boundary, compression event, and tool call is persisted to `state.db`, a SQLite database under `$HERMES_HOME`. It replaces the older per-session JSONL files and powers both analytics (dashboard, TUI sidebar) and the zero-cost `session_search` recall tool.
+Every message, session boundary, compression event, and tool call is persisted to `state.db`, a SQLite database under `$HERMES_HOME`. It replaces the older per-session JSONL files and powers both analytics (dashboard, TUI sidebar) and the zero-cost `session_search` recall tool. Application code reaches it through `persistence_assembly.open_persistence()` and the backend-neutral repository protocols in `persistence/`; the SQLite implementation is in `persistence/sqlite/`. `hermes_state.py` is now a compatibility shim for external plugins; the old `SessionDB` mixin modules are gone.
 
 ### 3.1 Schema
 
-The canonical DDL lives in `hermes_state_common.py` (`SCHEMA_SQL`); the store is at `SCHEMA_VERSION = 31`. The core tables:
+The canonical DDL lives in `persistence/sqlite/_schema_ddl.py` (`SCHEMA_SQL`); the store is at `SCHEMA_VERSION = 35`. Schema-version bumps v33–v35 are data-only migrations. The core tables:
 
 ```sql
 CREATE TABLE schema_version (version INTEGER NOT NULL);
@@ -251,7 +251,7 @@ CREATE TABLE async_delegations (
 );
 ```
 
-An index on `async_delegations(delivery_state, completed_at)` supports efficient polling for pending deliveries; display-related message indexes and the `message_uid` minting trigger are created in a deferred pass (`DEFERRED_INDEX_SQL`) that runs after `_reconcile_columns()` so legacy databases get them too.
+An index on `async_delegations(delivery_state, completed_at)` supports efficient polling for pending deliveries; display-related message indexes and the `message_uid` minting trigger are created in a deferred pass (`DEFERRED_INDEX_SQL`) that runs after `_reconcile_columns()` so legacy databases get them too. Later schema revisions also add `runtime_epoch`, `session_admissions`, `worker_executions`, `worker_receipts`, and `resumable_subagents` (the durable records behind `delegate_task(action="continue")`).
 
 A few of the newer mechanisms deserve their own notes:
 
@@ -265,7 +265,7 @@ Two FTS5 virtual tables index message content:
 - `messages_fts` — standard `unicode61` tokenizer for English/ASCII search.
 - `messages_fts_trigram` — `tokenize='trigram'` for CJK substring search.
 
-Both are external-content tables over a stable projection view (`messages_fts_src`): tool-result rows are indexed as a bounded prefix rather than in full, and the view, triggers, and backfill all share one content expression so FTS5's `rebuild`/integrity checks always agree with the stored tokens. This closed the recurring `fts5` checksum-mismatch drift where the index and the table disagreed on what had been indexed. A schema-v23 deferred-rebuild protocol (state_meta keys `fts_rebuild_high_water` and `fts_rebuild_progress`) tracks which rows are in the index while a background rebuild is pending, and every trigger gates on that predicate — firing an external-content delete for a row that is not in the index corrupts it.
+Both are external-content tables over a stable projection view (`messages_fts_src`): tool-result rows are indexed as a bounded prefix rather than in full, and the view, triggers, and backfill all share one content expression so FTS5's `rebuild`/integrity checks always agree with the stored tokens. This closed the recurring `fts5` checksum-mismatch drift where the index and the table disagreed on what had been indexed. A deferred-rebuild protocol (state_meta keys `fts_rebuild_high_water` and `fts_rebuild_progress`) tracks which rows are in the index while a background rebuild is pending, and every trigger gates on that predicate — firing an external-content delete for a row that is not in the index corrupts it. The current layout is `FTS_STORAGE_VERSION = 3`; the stable `messages_fts_src` projection means the triggers, rebuilds, and integrity checks all read exactly the same indexed content.
 
 ### 3.1.1 Per-model usage attribution (`session_model_usage`, v20)
 
@@ -313,7 +313,7 @@ Three later schema features changed how transcript rows are addressed and replay
 Because the DB is shared across processes (gateway workers, CLI sessions, cron runners, desktop readers), writes use:
 
 - **WAL mode** with `DELETE` fallback on filesystems that cannot support WAL — the incompatibility markers are `locking protocol` (NFS/SMB/WSL1), `not authorized` (some FUSE mounts), and `disk i/o error` (ZFS corrupts the `-shm` file under concurrent bursts via copy-on-write + mmap). Either failure would silently break everything, so the store falls back to DELETE (readers block on writes) and logs a once-per-process warning.
-- **WAL-reset-bug refusal** — SQLite builds in the 3.7.0–3.51.2 range carry the upstream WAL-reset bug (fixed in 3.51.3, backported to 3.50.7 and 3.44.6; see sqlite.org/wal.html#walresetbug). On a vulnerable build `hermes_state_wal` refuses to enable WAL on a non-WAL file and uses DELETE instead — a WAL reset on those builds can discard committed frames. The runtime probe (`hermes_cli/sqlite_runtime.py`) reports the linked SQLite version so installers and doctor can name the problem.
+- **WAL-reset-bug refusal** — SQLite builds in the 3.7.0–3.51.2 range carry the upstream WAL-reset bug (fixed in 3.51.3, backported to 3.50.7 and 3.44.6; see sqlite.org/wal.html#walresetbug). On a vulnerable build `sqlite_support.py` refuses to enable WAL on a non-WAL file and uses DELETE instead — a WAL reset on those builds can discard committed frames. The runtime probe (`hermes_cli/sqlite_runtime.py`) reports the linked SQLite version so installers and doctor can name the problem.
 - **Application-level retry with jitter, TIME-based** — `BEGIN IMMEDIATE`, then on `database is locked` sleep a random `20–150 ms`, escalating to `250 ms–1 s` after 2 seconds of contention. Patience is a *time budget*, not an attempt count: `20 s` for routine writes, `60 s` for transcript writes (whose failure aborts the turn), `0.5 s` for observation-only heartbeat/label writes on the response-critical path, and `5 s` for a live compression lease (which is a correctness boundary, not just a busy signal). Attempt-counted budgets destroyed turns on a healthy store; a sibling legitimately holding the lock for seconds is normal (checkpoint at close, VACUUM, recovery).
 - **Bounded PASSIVE checkpoints** — a `PRAGMA wal_checkpoint(PASSIVE)` every 50 successful writes keeps the WAL file bounded; `journal_size_limit` is raised to 64 MiB so checkpointed space is actually returned to the filesystem (SQLite's default is unlimited).
 - **Bounded FTS merges** — FTS5 `'optimize'` costs 9–18 s per index on a large DB, longer than a writer's patience, so instead a bounded `'merge'` runs every 1,000 writes (capped pages per index, stopping on no-progress).
@@ -321,8 +321,8 @@ Because the DB is shared across processes (gateway workers, CLI sessions, cron r
 
 Two more resource guards protect read-heavy deployments:
 
-- **Read-connection pool** (`hermes_state_readpool.py`) — read-only connections are budgeted: at most 8 alive per database file, 24 per process across all profiles' `state.db`s, and a descriptor-headroom gate yields the pool when the *process* is close to its fd limit (whatever is consuming it — an EMFILE surfaced in an unrelated tool is still an outage). Idle pooled readers keep their permit and are reclaimable across peers on the same path. Past a ceiling, reads degrade to the (shared) writer connection — slower, but never a wedge.
-- **PID-namespace-qualified lock holders** (`hermes_state_pidns.py`) — lock/lease holder rows record a pid plus its PID namespace, so a stale holder is only probed/broken when the recorded pid is actually checkable from this namespace. Without that qualification a container restart can reuse a pid and make a dead holder look alive (or a live one look dead).
+- **Read-connection pool** (`persistence/sqlite/_state/readpool.py`) — read-only connections are budgeted: at most 8 alive per database file, 24 per process across all profiles' `state.db`s, and a descriptor-headroom gate yields the pool when the *process* is close to its fd limit (whatever is consuming it — an EMFILE surfaced in an unrelated tool is still an outage). Idle pooled readers keep their permit and are reclaimable across peers on the same path. Past a ceiling, reads degrade to the (shared) writer connection — slower, but never a wedge.
+- **PID-namespace-qualified lock holders** (`persistence/sqlite/_state/common.py`, with lock diagnostics in `lockowners.py` / `lockguard.py`) — lock/lease holder rows record a pid plus its PID namespace, so a stale holder is only probed/broken when the recorded pid is actually checkable from this namespace. Without that qualification a container restart can reuse a pid and make a dead holder look alive (or a live one look dead).
 
 Malformed-schema recovery (duplicate `sqlite_master` rows, typically from FTS5 corruption) is handled automatically: `repair_state_db_schema` attempts a `sqlite_master` de-duplication pass, then falls back to dropping and rebuilding the FTS layer while preserving canonical `sessions`/`messages` rows.
 
@@ -336,7 +336,7 @@ A `compression_locks` table prevents two compressors from racing on the same ses
 
 ### 3.4 Declarative schema evolution
 
-Column additions are handled by `_reconcile_columns()`, which diffs live tables against the canonical `SCHEMA_SQL` on every startup and `ALTER TABLE ADD COLUMN`s anything missing. Data migrations that transform existing rows still live in a version-gated chain (`SCHEMA_VERSION = 31`). Migrations above the pure-column baseline include the FTS5 storage-version migration (schema v23, which moved `messages_fts` onto the stable projection view and can defer its index rebuild to a background pass) and the `message_uid` backfill, which runs in bounded slices instead of one startup UPDATE over the whole table.
+Column additions are handled by `_reconcile_columns()`, which diffs live tables against the canonical `SCHEMA_SQL` on every startup and `ALTER TABLE ADD COLUMN`s anything missing. Data migrations that transform existing rows still live in a version-gated chain (`SCHEMA_VERSION = 35`). Migrations above the pure-column baseline include the FTS5 storage-version migration (schema v23, which moved `messages_fts` onto the stable projection view and can defer its index rebuild to a background pass) and the `message_uid` backfill, which runs in bounded slices instead of one startup UPDATE over the whole table.
 
 ### 3.5 Workspace grouping (`workspace_key()`)
 
@@ -344,7 +344,7 @@ The top-level `workspace_key(row)` function returns a session's workspace groupi
 
 ### 3.6 Session recovery (recoverable end reasons)
 
-`find_latest_gateway_session_for_peer()` (used by `recover_session_for_session_key()`) treats a set of end reasons as *recoverable* — a session ended this way can be resumed rather than orphaned. The set (`_RECOVERABLE_END_REASONS` in `hermes_state_common.py`) is currently `agent_close`, `ws_orphan_reap`, `superseded_by_resume`, and `startup_orphan_reap`. `ws_orphan_reap` dates from the dashboard-viewer-disconnect bug (#60609) that left gateway sessions silently abandoned; `superseded_by_resume` marks a session another process resumed over (the old holder must not keep writing); `startup_orphan_reap` is the dead-gateway sweep that consults `gateway_heartbeats` (§3.1) so idle-but-live backends are not reaped on a shared `state.db`. Recovery is also profile-fenced: a session cannot be recovered outside its owning profile.
+`find_latest_gateway_session_for_peer()` (used by `recover_session_for_session_key()`) treats a set of end reasons as *recoverable* — a session ended this way can be resumed rather than orphaned. The set (`_RECOVERABLE_END_REASONS` in `persistence/sqlite/_state/common.py`) is currently `agent_close`, `ws_orphan_reap`, `superseded_by_resume`, and `startup_orphan_reap`. `ws_orphan_reap` dates from the dashboard-viewer-disconnect bug (#60609) that left gateway sessions silently abandoned; `superseded_by_resume` marks a session another process resumed over (the old holder must not keep writing); `startup_orphan_reap` is the dead-gateway sweep that consults `gateway_heartbeats` (§3.1) so idle-but-live backends are not reaped on a shared `state.db`. Recovery is also profile-fenced: a session cannot be recovered outside its owning profile.
 
 ### 3.7 Session import
 
@@ -368,7 +368,7 @@ Live runtime state is intentionally reset on import: gateway routing, handoff st
 
 The `session_search` tool is the agent’s primary long-term recall surface. It operates entirely on `state.db` via the FTS5 index — no auxiliary LLM calls, no summarization, no embeddings.
 
-### 4.1 Four calling shapes
+### 4.1 Five calling shapes
 
 The tool infers its mode from the arguments rather than an explicit mode parameter:
 
@@ -388,7 +388,10 @@ The tool infers its mode from the arguments rather than an explicit mode paramet
 3. **READ** — `session_id` only (no anchor)  
    Dumps the whole session: first 20 + last 10 messages for large sessions, with a pointer to scroll the middle.
 
-4. **BROWSE** — no arguments  
+4. **SEARCH-IN-SESSION** — `query` + `session_id`
+   Runs FTS5 scoped to that session instead of across the store. This is the follow-up shape after discovery identifies the right session but not the exact message; it returns the same message/anchor fields and can then be scrolled.
+
+5. **BROWSE** — no arguments
    Lists recent sessions with titles, previews, timestamps, and message counts.
 
 ### 4.2 FTS5 query syntax
@@ -410,7 +413,7 @@ Role filtering defaults to `user,assistant` so tool-output noise is excluded fro
 
 ### 4.3 Cross-profile reads
 
-The tool accepts a `profile` argument for read-only access to another profile's `state.db` (opened `mode=ro`, safe on a live DB). Profiles are isolation islands: a *bare* session id never falls through to a scan of every other profile's DB — that scan returned another profile's full transcript to any caller holding an id (#106761), so it was removed. A miss in the current profile returns an error with the exact remediation: pass `profile=<name>` or use the `@session:<profile>/<id>` link syntax the tool renders in its own output.
+The tool accepts a `profile` argument for read-only access to another profile's store (the SQLite backend opens it `mode=ro`, safe on a live DB). Profiles are isolation islands: a *bare* session id never falls through to a scan of every other profile's DB — that scan returned another profile's full transcript to any caller holding an id (#106761), so it was removed. A miss in the current profile returns an error with the exact remediation: pass `profile=<name>` or use the `@session:<profile>/<id>` link syntax the tool renders in its own output. In a multiplexed gateway, cross-profile reads are also **confined by tenant**: secondary profiles may read only their own store, while the root profile retains cross-profile reads so its links resolve.
 
 ---
 
@@ -420,7 +423,7 @@ The provider landscape was restructured: providers that used to ship in-tree —
 
 ### Holographic Memory FTS5 Sanitizer
 
-The Holographic memory provider applies an FTS5 query sanitizer to `search_facts` and natural-language recall queries, preventing malformed FTS5 syntax from causing search failures. This mirrors the same sanitization logic used by `session_search`.
+The Holographic memory provider applies an FTS5 query sanitizer to its fact-recall queries, preventing malformed FTS5 syntax from causing search failures. This mirrors the same sanitization logic used by `session_search`.
 
 ### Holographic compaction-summary harvesting
 
@@ -467,12 +470,15 @@ MemoryProvider (ABC)
       ├── on_delegation(task, result, *, child_session_id)
       ├── get_config_schema() / save_config(values, hermes_home)
       ├── on_memory_write(action, target, content, metadata)
+      ├── on_profile_created(profile_name, hermes_home)
+      ├── on_profile_renamed(old_name, new_name, hermes_home)
+      ├── read_config_fields(hermes_home) / write_config_fields(values, hermes_home)
       └── backup_paths() -> List[str]
 ```
 
 - `initialize()` receives `hermes_home` (profile-scoped storage; never hardcode `~/.hermes`), `platform`, `agent_context` (`primary` | `subagent` | `cron` | `flush` — providers should skip writes for non-primary contexts), `agent_identity`, `agent_workspace`, `user_id`, `user_id_alt`, `parent_session_id`, and other runtime context so providers can scope their storage correctly.
 - `sync_turn()` is called after every completed turn to persist the exchange. The manager strips skill-scaffolding text before forwarding so providers don’t ingest prompt-injection artifacts, and sends `turn_author` (`{"id", "name", "is_bot"}`) to providers whose signature accepts it — a shared gateway session carries several participants, so a provider keying durable state on identity must read it per turn.
-- `prefetch()` runs before the next API call, returning context text to inject into the user-visible turn. Results from all providers are merged and wrapped in `<memory-context>` fences with a system note instructing the model to treat the content as authoritative reference data. Oversized external-prefetch results are spilled to disk like plugin hook output (`tools/hook_output_spill.py`) so one provider cannot inflate the prompt prefix; an external provider's prefetch is additionally bounded by a timeout (`_EXTERNAL_PREFETCH_TIMEOUT_S`, 8 s).
+- `prefetch()` runs before the next API call, returning context text to inject into the user-visible turn. Results from all providers are merged and wrapped in `<memory-context>` fences with a system note instructing the model to treat the content as authoritative reference data. When `memory.prefetch_spill_enabled` is on, oversized external-prefetch results are spilled to disk like plugin hook output (`agent/hook_output_spill.py`) so one provider cannot inflate the prompt prefix (the opt-in defaults to false); an external provider's prefetch is additionally bounded by a timeout (`_EXTERNAL_PREFETCH_TIMEOUT_S`, 8 s).
 - `queue_prefetch()` triggers a background recall immediately after the turn, so the next `prefetch()` can return a cache hit. The whole pipeline is gated by `is_trivial_prompt()`: empty input, slash commands, and bare greetings/acknowledgements skip recall entirely — a round-trip saved, and stale context kept from derailing one-word replies.
 - `recall_status()` feeds the deterministic recall indicator (`MemoryManager.describe_recall()`), the `🧠 Provider — recalled N memories` line rendered right after prefetch so the user sees memory was used even if the model is silent.
 - Background provider work must run under the *caller's* contextvars (`ctx_bound` / `spawn_context_thread` in `agent/memory_provider.py`): profile isolation is a ContextVar-scoped `HERMES_HOME` override, and a worker thread started with an empty context silently lands on the default profile or fails closed on secrets.
@@ -496,7 +502,11 @@ self._memory_manager.sync_all(user_msg, assistant_response)
 self._memory_manager.queue_prefetch_all(user_msg)
 ```
 
-**Failure isolation** — a provider throwing an exception is caught, logged, and skipped. One broken backend never blocks another.
+**Failure isolation** — a provider throwing an exception is caught, logged, and skipped. One broken backend never blocks another. A separate **stuck-call gate** (`_StuckCallGate`) tracks background provider calls that have been in flight past the stall window; after too many pile up, the manager skips further sync/prefetch calls for that provider until a probe succeeds, so a wedged backend cannot pin one thread per fresh manager.
+
+**Egress scrubbing** — provider-bound text is passed through the redactor regardless of the user's `security.redact_secrets` setting: an external memory provider is an egress boundary, so secrets in a transcript must not leave the process merely because local display redaction was turned off.
+
+**Serialized session boundaries** — `commit_session_boundary_async()` submits `on_session_end()` and the subsequent `on_session_switch()` as one task on the manager's single background worker. The provider-side LLM extraction finishes before the provider rebinds to the new session, without blocking `/new` on the network round-trip; `claim_teardown()` / `release_soft()` ensure shutdown and cache-eviction paths do not call `shutdown()` twice.
 
 **Background sync** — `sync_all` and `queue_prefetch_all` dispatch work to a single-worker `ThreadPoolExecutor` (created lazily) so a wedged daemon cannot stall the turn-completion path. The executor is serialised (max_workers=1) so turn N is guaranteed to land before turn N+1 in the provider’s store.
 
@@ -559,7 +569,7 @@ The full picture — resolution order, the recovery ladder, transport adapters, 
 
 | Data | Destination | Trigger | Notes |
 |---|---|---|---|
-| Curated memory entries (`add`/`replace`/`remove`/`batch`) | `MEMORY.md`, `USER.md` | Tool call | Atomic temp-file + rename; batch is all-or-nothing |
+| Curated memory entries (`add`/`patch`/`remove`/`batch`) | `MEMORY.md`, `USER.md` | Tool call | Atomic temp-file + rename; batch is all-or-nothing |
 | Full message history | `state.db` → `messages` | Every turn | Includes tool_calls JSON, reasoning fields |
 | Session metadata (model, tokens, cost, title) | `state.db` → `sessions` | Session start / end / compression | `update_token_counts` increments per API call |
 | Per-model usage attribution | `state.db` → `session_model_usage` | Every API call (incremental) | Per-call deltas keyed by `(session_id, model, provider)`; fixes mid-session `/model` switch attribution |
@@ -573,7 +583,7 @@ The full picture — resolution order, the recovery ladder, transport adapters, 
 
 ### 7.1 What external providers receive
 
-- **Turn sync**: `user_text` (stripped of skill scaffolding), `assistant_text`, `session_id`, and optionally the full `messages` list (OpenAI-style conversation history as of the completed turn, including tool calls and tool results).
+- **Turn sync**: `user_text` (stripped of skill scaffolding), `assistant_text`, `session_id`, and optionally the full `messages` list (OpenAI-style conversation history as of the completed turn, including tool calls and tool results). Provider-bound copies are redacted even when local display redaction is disabled (see §5.3).
 - **Prefetch**: the cleaned user query; providers return arbitrary text that the manager wraps in `<memory-context>` fences.
 - **Session end**: the full `messages` list for end-of-session summarization or fact extraction.
 - **Session switch**: fired on `/resume`, `/branch`, `/reset`, `/new`, and context compression. Providers update cached per-session state (document IDs, turn counters) so subsequent writes land in the correct session record.
@@ -585,7 +595,7 @@ The full picture — resolution order, the recovery ladder, transport adapters, 
 
 The memory system sits at the intersection of prompt injection and data exfiltration risk. Several hard boundaries protect it:
 
-1. **Threat-pattern scanning** (`tools/threat_patterns.py`) — `"strict"` scope on memory writes catches promptware, SSH backdoors, credential exfil patterns, and exfiltration URLs. Matched entries are blocked from the tool and replaced with `[BLOCKED: …]` placeholders in the system-prompt snapshot.
+1. **Threat-pattern scanning** (`approval/threat_patterns.py`) — `"strict"` scope on memory writes catches promptware, SSH backdoors, credential exfil patterns, and exfiltration URLs. Matched entries are blocked from the tool and replaced with `[BLOCKED: …]` placeholders in the system-prompt snapshot.
 
 2. **Prompt-cache stability** — because the system-prompt snapshot is frozen at session start, a poisoned memory entry cannot retroactively alter past turns. It only affects new sessions, and only if the user does not notice and remove it via `memory(action=read)` + `remove`.
 
@@ -594,6 +604,8 @@ The memory system sits at the intersection of prompt injection and data exfiltra
 4. **Context fencing** — `sanitize_context()` and `StreamingContextScrubber` prevent provider output from leaking raw `<memory-context>` tags or system notes into the user-visible stream, which could be used to trick the model or downstream UI into treating injected text as privileged memory.
 
 5. **Drift detection** — `MemoryStore._detect_external_drift()` catches non-tool writes (patch tool, manual edit, concurrent session) and refuses to overwrite them, preventing silent data loss.
+
+6. **Egress redaction** — provider-bound payloads are redacted even when `security.redact_secrets` is false; the external provider is not allowed to become a secret exfiltration path.
 
 ---
 
@@ -650,7 +662,7 @@ The diagram below shows the system prompt as a **static header** above the loop 
 │                          ▼                                            │
 │   ┌──────────────────────────────────────────────────────────────┐   │
 │   │  FINALISE TURN                                                │   │
-│   │  · append user + assistant messages to SessionDB              │   │
+│   │  · append user + assistant messages to the session store     │   │
 │   │  · sync_all(user, assistant) ─────► background executor       │   │
 │   │  · queue_prefetch(user) ─────────► background executor       │   │
 │   │    (warms cache for NEXT turn)                                │   │
@@ -690,7 +702,7 @@ The Hermes codebase treats memory-related tests as integration-critical:
 
 - **E2E state DB tests** (`tests/hermes_state/`) exercise real SQLite operations against temp databases, including FTS5 queries, CJK fallback, malformed-schema recovery, WAL fallback and cross-VM WAL refusal, the read pool, and compression-lock races.
 - **Memory provider contract tests** (`tests/agent/test_memory_provider.py`) verify the `MemoryManager` fan-out, tool-name conflict rejection, skill-scaffolding stripping, metadata mode negotiation, and background sync serialization.
-- **Session search tests** (`tests/tools/test_session_search.py`) validate the four calling shapes, cross-profile resolution, lineage deduplication, and scroll anchoring.
+- **Session search tests** (`tests/tools/test_session_search.py`) validate the five calling shapes, cross-profile resolution and confinement, lineage deduplication, and scroll anchoring.
 - **Write-approval tests** (`tests/tools/test_write_approval.py`) gate memory mutations inline and via staging.
 
 No mock is substituted for real SQLite or real `ThreadPoolExecutor` behavior in tests that assert ordering, locking, or schema migration correctness.
@@ -792,7 +804,7 @@ User sends message "remind me about the docker refactor we discussed"
                  │
                  ▼
 ┌────────────────────────────────────────────────────────────────┐
-│  5.  SessionDB persists the turn                               │
+│  5.  Session store persists the turn                           │
 │      • append_message() inserts user + assistant rows           │
 │      • update_token_counts() increments input/output tokens     │
 │      • FTS5 triggers auto-update messages_fts + trigram indexes │
@@ -813,7 +825,7 @@ Sessions in Hermes are not monolithic. Three kinds of lineage split the conversa
 | **Branch** | `/branch` command | Visible sibling | Forks from a point in time; both branches remain browsable |
 | **Delegate subagent** | `delegate_task` tool | Hidden child (orphan-on-delete) | Subagent runs with `skip_memory=True`; parent observes via `on_delegation` |
 
-`SessionDB` stores `parent_session_id` on every row. Child sessions created **after** the parent ended with `end_reason='compression'` are considered compression continuations; those created while the parent is still live are either branches or delegate runs. The `_LISTABLE_CHILD_SQL` predicate uses both the `_branched_from` JSON marker and the legacy `end_reason='branched'` heuristic to decide which children surface in session pickers.
+The session store records `parent_session_id` on every row. Child sessions created **after** the parent ended with `end_reason='compression'` are considered compression continuations; those created while the parent is still live are either branches or delegate runs. The `_LISTABLE_CHILD_SQL` predicate uses both the `_branched_from` JSON marker and the legacy `end_reason='branched'` heuristic to decide which children surface in session pickers.
 
 When a session is **deleted** (e.g. `/delete` or prune), delegate subagent runs are cascade-deleted via the `_delegate_from` marker, while branch children are preserved. Orphaned untagged children (older sessions with no title and ≤25 messages that contain tool rows) are also left alone because they might be subagent runs whose parent was already deleted.
 
@@ -825,10 +837,10 @@ Gateway session recovery via `find_latest_gateway_session_for_peer()` treats `ag
 
 Different agent contexts treat memory differently:
 
-- **CLI foreground** — full memory stack active: `MemoryStore`, `SessionDB`, external provider, inline write-approval prompts.
+- **CLI foreground** — full memory stack active: `MemoryStore`, the session store, external provider, inline write-approval prompts.
 - **CLI background / script** — same stack, but write-approval stages instead of prompting inline.
-- **Gateway** (Telegram, Discord, Slack, …) — `MemoryStore` and `SessionDB` active; external provider receives `platform`, `user_id`, `chat_id`, etc. for per-user/per-chat scoping. Cron jobs pass `skip_memory=True` by default because system-prompt scaffolding would corrupt user representations.
-- **TUI / Desktop** — `SessionDB` is read-only on the sidebar; memory mutations happen through the CLI backend.
+- **Gateway** (Telegram, Discord, Slack, …) — `MemoryStore` and the session store are active; external provider receives `platform`, `user_id`, `chat_id`, etc. for per-user/per-chat scoping. Cron jobs pass `skip_memory=True` by default because system-prompt scaffolding would corrupt user representations.
+- **TUI / Desktop** — the session store is read-only on the sidebar; memory mutations happen through the CLI backend.
 - **Subagent** — created with `skip_memory=True`; has no `MemoryStore` and no external provider session. The parent’s provider gets the task + result via `on_delegation()` so the parent still learns from delegated work.
 
 ---
@@ -839,9 +851,9 @@ Different agent contexts treat memory differently:
 |---|---|---|
 | `MemoryStore.load_from_disk()` | ~1–5 ms | File read + split by `§` |
 | `MemoryStore.add()` | ~5–20 ms | File lock + temp write + atomic rename |
-| `SessionDB.append_message()` | ~1–5 ms | SQLite WAL write + trigger fire |
-| `SessionDB.search_messages()` | ~10–50 ms | FTS5 MATCH + JOIN to sessions |
-| `SessionDB.get_anchored_view()` | ~5–20 ms | Two indexed range scans |
+| Store `append_message()` | ~1–5 ms | SQLite WAL write + trigger fire |
+| Store `search_messages()` | ~10–50 ms | FTS5 MATCH + JOIN to sessions |
+| Store `get_anchored_view()` | ~5–20 ms | Two indexed range scans |
 | `MemoryManager.prefetch_all()` | ~0–5 ms | Cached result from last `queue_prefetch` |
 | `MemoryManager.sync_all()` (hot path) | ~0 ms | Returns immediately; work queued to background thread |
 | External provider `sync_turn()` | 50 ms – 5 s | Network RTT + provider indexing latency |
@@ -856,9 +868,9 @@ The agent is designed so that the external provider, which is by far the slowest
 | Symptom | Likely cause | Automatic recovery |
 |---|---|---|
 | Session DB not available | NFS/SMB/ZFS/FUSE filesystem blocking WAL | Falls back to `journal_mode=DELETE`; logs one warning per process |
-| WAL refused on this machine | Linked SQLite carries the WAL-reset bug (3.7.0–3.51.2; fixed 3.51.3+, backports 3.50.7/3.44.6) | `hermes_state_wal` keeps the database on DELETE and names the build in the warning; `hermes_cli/sqlite_runtime.py` probes report the version so installers can fix it |
+| WAL refused on this machine | Linked SQLite carries the WAL-reset bug (3.7.0–3.51.2; fixed 3.51.3+, backports 3.50.7/3.44.6) | `sqlite_support.py` keeps the database on DELETE and names the build in the warning; `hermes_cli/sqlite_runtime.py` probes report the version so installers can fix it |
 | btree corruption on macOS (`btreeInitPage error 11`) | macOS `fsync()` doesn't guarantee durability; WAL checkpoint race with process termination (launchd shutdown) | `_enforce_macos_synchronous_full()` sets `synchronous=FULL`; `_apply_macos_checkpoint_barrier()` enables `checkpoint_fullfsync=1` (F_FULLFSYNC at checkpoint boundaries) |
-| Reads slow under many profiles / high fd pressure | Read-connection ceilings reached, or the process is near EMFILE | Readers degrade to the shared writer connection (slower, not wedged); `hermes_state_readpool.py` bounds 8 per file / 24 per process with a 64-fd reserve |
+| Reads slow under many profiles / high fd pressure | Read-connection ceilings reached, or the process is near EMFILE | Readers degrade to the shared writer connection (slower, not wedged); `persistence/sqlite/_state/readpool.py` bounds 8 per file / 24 per process with a 64-fd reserve |
 | FTS5 module missing | Python built without FTS5 | Disables full-text search; message persistence still works |
 | FTS5 checksum mismatch | Index and table disagreed on indexed content | Rebuilt on demand; the index reads from the stable `messages_fts_src` projection so rebuild and triggers can't disagree again |
 | Malformed schema (duplicate messages_fts) | Crash during FTS5 creation | Auto-repair: de-duplicate `sqlite_master`, or drop FTS and rebuild from messages |
@@ -877,27 +889,28 @@ The agent is designed so that the external provider, which is by far the slowest
 |---|---|
 | `tools/memory_tool.py` | `memory` tool entry point, config wiring, write-approval glue, staged-entry pinning; re-exports from the store |
 | `tools/memory_tool_store.py` | `MemoryStore`: entry lifecycle, batch ops, file locking, threat scanning, drift detection, consolidation-failure cap |
-| `hermes_state.py` | `SessionDB` facade: connection setup, write-retry patience budgets, checkpoint/FTS-merge cadence, session import |
-| `hermes_state_common.py` | Canonical `SCHEMA_SQL`, `SCHEMA_VERSION`, `_RECOVERABLE_END_REASONS`, `_LISTABLE_CHILD_SQL` |
-| `hermes_state_schema.py` | Schema migration chain, `_reconcile_columns()`, FTS5 setup incl. the `messages_fts_src` projection and deferred-rebuild protocol |
-| `hermes_state_wal.py` | WAL application/fallback, WAL-reset-bug refusal, WAL size limit, macOS `synchronous=FULL` / `checkpoint_fullfsync` |
-| `hermes_state_readpool.py` | Read-connection budgeting (per-file/process permits, fd-headroom gate) |
-| `hermes_state_pidns.py` / `hermes_state_lockowners.py` / `hermes_state_lockguard.py` | PID-namespace-qualified lock/lease holder probing and write-lock holder diagnostics |
-| `hermes_state_messages.py` | Message CRUD incl. `message_uid`, `api_content` sidecar, display identity/order, compaction-aware restore |
-| `hermes_state_compression.py` | Compression locks/leases, lineage walk with cycle detection, fallback streak |
-| `hermes_state_sessions.py` | Session CRUD, `workspace_key()`, listing/deletion/prune guards |
-| `hermes_state_gateway.py`, `hermes_state_telegram.py`, `hermes_state_rewind.py`, `hermes_state_usage.py`, `hermes_state_titles.py`, `hermes_state_search.py`, `hermes_state_repair.py`, `hermes_state_health.py`, … | Further SessionDB mixins (gateway recovery, rewind, per-model usage, titles, search, repair, health) |
-| `tools/session_search_tool.py` | `session_search()` tool with four shapes (discover, scroll, read, browse), explicit cross-profile reads |
-| `agent/memory_manager.py` | `MemoryManager`, provider orchestration, background executor + bounded drain, recall indicator, context fencing, tool injection, skill-scaffolding strip |
-| `agent/memory_provider.py` | `MemoryProvider` ABC defining the lifecycle contract; `ctx_bound` contextvars propagation; `is_trivial_prompt` recall gate |
+| `persistence/__init__.py`, `persistence/core/`, `persistence/conversation/`, `persistence/authority/` | Backend-neutral store contracts: repository protocols, typed records, profile scope, capability declarations, errors, identities |
+| `persistence_assembly.py` | Profile-scoped store construction (`open_persistence()`, read-only readers), health checks, store location |
+| `persistence/sqlite/_schema_ddl.py`, `_schema.py` | `SCHEMA_SQL`, `SCHEMA_VERSION = 35`, migration chain, `_reconcile_columns()`, FTS5 setup incl. the `messages_fts_src` projection and deferred-rebuild protocol |
+| `sqlite_support.py`, `persistence/sqlite/_holder.py` | WAL application/fallback, WAL-reset-bug refusal, WAL size limit, connection holders, macOS `synchronous=FULL` / `checkpoint_fullfsync` |
+| `persistence/sqlite/_state/readpool.py` | Read-connection budgeting (per-file/process permits, fd-headroom gate) |
+| `persistence/sqlite/_state/common.py`, `lockowners.py`, `lockguard.py` | PID-namespace-qualified lock/lease holder probing and write-lock holder diagnostics |
+| `persistence/sqlite/conversation/_store/messages.py` | Message CRUD incl. `message_uid`, `api_content` sidecar, display identity/order, compaction-aware restore |
+| `persistence/authority/coordination.py`, `persistence/sqlite/authority/coordination.py` | Compression locks/leases, turn leases, durable delegation coordination, PID-liveness checks |
+| `persistence/sqlite/conversation/_store/sessions.py` | Session CRUD, `workspace_key()`, listing/deletion/prune guards |
+| `persistence/sqlite/gateway/`, `persistence/sqlite/conversation/_store/`, `persistence/sqlite/_state/` | Gateway recovery/routing, rewind, per-model usage, titles, search, repair, health, and other backend modules |
+| `tools/session_search_tool.py` | `session_search()` tool with five shapes (discover, scroll, read, search-in-session, browse), explicit/confined cross-profile reads |
+| `agent/memory_manager.py` | `MemoryManager`, provider orchestration, background executor + bounded drain, stuck-call gating, egress scrubbing, recall indicator, context fencing, tool injection, skill-scaffolding strip |
+| `agent/memory_provider.py` | `MemoryProvider` ABC defining lifecycle, profile, config, and pre-compress-checkpoint contracts; `ctx_bound` contextvars propagation; `is_trivial_prompt` recall gate |
 | `plugins/memory/__init__.py` | Provider discovery (bundled → user → project → entry points), `load_memory_provider()`, synthetic package registration |
 | `plugins/memory/<name>/` | Bundled providers: byterover, holographic, openviking, retaindb |
 | `hermes_cli/memory_provider_migration.py` | Catalog migration for providers that left core; outcomes surfaced at startup and on `hermes update` |
 | `agent/auxiliary_client.py` | `call_llm()`, provider resolution chains, recovery ladder, Codex/Anthropic/Bedrock adapters, Portal attribution, temperature/compaction overrides |
+| `hermes_state.py`, `hermes_state_common.py`, `hermes_state_registry.py`, `hermes_state_loop_guard.py` | Deprecated compatibility surfaces only; no session-storage implementation |
 | `agent/agent_init.py` | Wiring `MemoryStore`, `MemoryManager`, external provider init (incl. `recover_at_startup`), profile-scoped kwargs assembly |
 | `run_agent.py` | `_sync_external_memory_for_turn()`, `shutdown_memory_provider()`, `commit_memory_session()`, trivial-prompt recall gate, interrupt gating |
-| `tools/write_approval.py` | Inline / staged approval gate for memory and skill writes |
-| `tools/threat_patterns.py` | Injection/exfil pattern scanner used by memory, skills, and context-file loaders |
+| `approval/write_approval.py` | Inline / staged approval gate for memory and skill writes |
+| `approval/threat_patterns.py` | Injection/exfil pattern scanner used by memory, skills, and context-file loaders |
 
 ---
 
@@ -906,7 +919,7 @@ The agent is designed so that the external provider, which is by far the slowest
 Hermes’ memory system is deliberately layered:
 
 - **Core memory** (`MemoryStore`) gives the agent fast, bounded, curated notes that ride in the system prompt — frozen for the entire session to protect the API prefix cache.
-- **Session storage** (`SessionDB`) gives durable, full-text-searchable conversation history with zero LLM overhead, powering the `session_search` tool, the dashboard sidebar, and all analytics.
+- **Session storage** (`persistence/` + `persistence_assembly`) gives durable, full-text-searchable conversation history with zero LLM overhead, powering the `session_search` tool, the dashboard sidebar, and all analytics.
 - **Pluggable providers** (`MemoryManager` + `MemoryProvider` ABC) give users the option to sync conversation state to external backends (bundled: Byterover, Holographic, OpenViking, RetainDB; formerly-bundled Honcho/Mem0/Supermemory/Hindsight now install from the plugin catalog with an automatic migration), but only one at a time to keep the tool surface small and predictable.
 - **Auxiliary client** (`agent/auxiliary_client.py`) gives memory-related side tasks a reliable, fallback-rich LLM client without duplicating provider logic in every subsystem.
 

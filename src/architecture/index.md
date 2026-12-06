@@ -22,7 +22,7 @@ At its heart, the loop is a **single-pass turn processor** with tool-result rein
                             │
                             ▼
 ┌─────────────────────────────────────────────────────────────┐
-│  LOOP while iterations < max_turns (default 90)               │
+│  LOOP while iterations < max_turns (default: unlimited)      │
 │                                                             │
 │  a. CALL LLM with messages + tool schemas                   │
 │                                                             │
@@ -70,7 +70,7 @@ When `api_mode == "codex_app_server"`, the whole turn is handed to the Codex app
 | `agent.budget_warning_ratio` | None | One-time model-visible checkpoint warning before a finite turn cap is exhausted (ratio strictly between 0 and 1) |
 | `agent.run_budget_seconds` | None | Wall-clock budget per run: one-time wrap-up notice at 80% elapsed; provider stale timeouts capped to the remaining budget |
 | `tool_use_enforcement` | "auto" | "auto" enforces tool use for the `codex_responses` api_mode only; `true` forces it for all models |
-| `delegation.max_iterations` | 250 | Per-subagent iteration cap (own budget, independent of the parent's) |
+| `delegation.max_iterations` | None (unlimited) | Optional per-subagent iteration cap (own budget, independent of the parent's); a positive integer sets a finite cap |
 | `context_length` | model-dependent | Token budget before compression fires |
 | `compression.threshold` | 0.50 | Fraction of context filled before summarization |
 | `compression.target_ratio` | 0.20 | How much to shrink context when compressing |
@@ -78,7 +78,7 @@ When `api_mode == "codex_app_server"`, the whole turn is handed to the Codex app
 | `compression.protect_last_n` | 20 | Recent messages always preserved (~10 full turns) |
 | `compression.codex_gpt55_autoraise` | true | Raise threshold to 85% for Codex GPT-5.5 |
 | `compression.codex_app_server_auto` | native | Codex app-server thread-compaction mode |
-| `prompt_caching.cache_ttl` | "5m" | Anthropic cached-prefix TTL ("5m", "1h", or "auto") |
+| `prompt_caching.cache_ttl` | "auto" | Anthropic cached-prefix TTL: 1h for human-paced sessions, 5m for machine-driven sessions, or an explicit "5m"/"1h" |
 
 ## 1.2 System Prompt Construction
 
@@ -102,7 +102,7 @@ The assembled prompt is sent on **every** LLM call within the conversation. Chan
 
 ### Prompt Caching TTL
 
-When using Anthropic (native or via OpenRouter), the system prompt prefix is eligible for provider-side caching. The `prompt_caching.cache_ttl` config option controls the cache lifetime: `"5m"` (default) or `"1h"` for long sessions with pauses between turns. This does not change the prompt content — it only tells the provider how long to keep the cached prefix.
+When using Anthropic (native or via OpenRouter), the system prompt prefix is eligible for provider-side caching. The `prompt_caching.cache_ttl` config option controls the cache lifetime. The default, `"auto"`, picks `"1h"` for human-paced sessions (CLI, TUI, desktop, messaging) and `"5m"` for subagent, cron, oneshot, webhook, kanban, API-server, tool, batch, and curator traffic. An explicit `"5m"` or `"1h"` pins the lifetime; a falsy value disables caching. `prompt_caching.route_ttl_ceilings` can cap the TTL per provider. This does not change the prompt content — it only tells the provider how long to keep the cached prefix.
 
 ## 1.3 Message Flow & Role Alternation
 
@@ -124,20 +124,20 @@ If multiple tools are called in parallel (see §1.5), each gets its own `role="t
 
 ## 1.4 The Turn Lifecycle
 
-A "turn" is one user message plus however many loop iterations it takes to get a final text response. The lifecycle is managed by `agent/turn_context.py` (~1,330 lines) and `agent/turn_finalizer.py` (~800 lines):
+A "turn" is one user message plus however many loop iterations it takes to get a final text response. The lifecycle is managed by `agent/turn_context.py` and `agent/turn_finalizer.py`:
 
-1. **Pre-turn** — `build_turn_context()` gathers ambient state: source platform (cli, telegram, discord, ...), session ID, user ID, thread/topic ID, loaded skills, and the current model/provider. It also warms the environment probe off-thread, handles memory prefetch and persist overrides, and runs **turn-start compaction** (`agent/turn_context_compaction.py::run_turn_start_compaction`). Ordering matters: the DB session row is created only *after* the system prompt is built (else it persists `system_prompt=NULL` and costs a cache miss) and *before* preflight compression.
+1. **Pre-turn** — `build_turn_context()` gathers ambient state: source platform (cli, telegram, discord, ...), session ID, user ID, thread/topic ID, loaded skills, and the current model/provider. It also warms the environment probe off-thread, handles memory prefetch and persist overrides, and runs **turn-start compaction** (`agent/turn_context_compaction.py::run_turn_start_compaction`). Ordering matters: the session row is created only *after* the system prompt is built (else it persists `system_prompt=NULL` and costs a cache miss) and *before* preflight compression.
 2. **Execution** — The loop runs as described above.
 3. **Finalization** — `turn_finalizer.py::finalize_turn()` handles:
    - Token usage tracking and cost estimation (`agent/usage_pricing.py`)
    - Trajectory / scratchpad persistence (`agent/trajectory.py`)
    - Background memory review nudge (`agent/background_review.py`)
-   - Session state sync to SQLite (`hermes_state.py`)
+   - Session state sync through the storage interface (`persistence_assembly.py`, `persistence/`; `hermes_state.py` is a deprecated compatibility facade)
    - Compression check — if context is near the threshold, `agent/context_compressor.py` or `agent/conversation_compression.py` fires.
 
 ### Iteration Budget
 
-The loop enforces iteration limits via `agent/iteration_budget.py`, a thread-safe per-agent consume/refund counter. The parent's cap resolves from `agent.max_turns` — **unlimited by default** (the constructor default is `sys.maxsize`, and config `null` means unlimited, because finite caps caused silent mid-task truncation); each subagent's cap is `delegation.max_iterations` (default 250), so total iterations across parent + subagents can exceed the parent's cap. The `execute_code` tool gets iterations refunded because its internal Python loop is conceptually part of a single tool call.
+The loop enforces iteration limits via `agent/iteration_budget.py`, a thread-safe per-agent consume/refund counter. The parent's cap resolves from `agent.max_turns` — **unlimited by default** (the constructor default is `sys.maxsize`, and config `null` means unlimited, because finite caps caused silent mid-task truncation); each subagent's cap resolves from `delegation.max_iterations`, which is also **unlimited by default**, so total iterations across parent + subagents can exceed the parent's cap. A positive integer sets a finite child budget. The `execute_code` tool gets iterations refunded because its internal Python loop is conceptually part of a single tool call.
 
 A `_budget_grace_call` escape hatch allows one extra iteration when the budget is exhausted, preventing hard cutoff on the edge case where a final API call is in-flight. Optional guards soften finite caps rather than restoring them: `agent.budget_warning_ratio` injects a one-time model-visible checkpoint warning before the cap is exhausted, and `agent.run_budget_seconds` wraps the run with a wall-clock budget (wrap-up notice at 80% elapsed; `_maybe_inject_run_budget_wrapup` in the loop).
 
@@ -213,15 +213,15 @@ The compression summary call no longer sets `max_tokens` on the API request. The
 
 ### Compression Lock
 
-A lease-based compression lock prevents two compressors from racing on the same session (e.g. parent agent + background-review fork both deciding to compress). The lock is now a **cross-process SQLite lease** (`hermes_state_compression.py::try_acquire_compression_lock()`): a 300-second TTL, holder-qualified release (`DELETE ... WHERE holder = ?`), and transparent reclaim of expired locks plus structured holders whose recorded PID is provably dead — so a crashed process cannot wedge the session, and PID reuse can never steal a live lease. On top of the lease, `agent/conversation_compression.py` adds a cancellation fence (`retain_compression_lock_until_worker_done()` / `release_cancelled_compression_lock()`) so a cancelled compressor cannot release the lease while a worker it spawned is still writing.
+A lease-based compression lock prevents two compressors from racing on the same session (e.g. parent agent + background-review fork both deciding to compress). The lock is a **cross-process SQLite lease** (`persistence/authority/coordination.py::try_acquire_compression_lock()`, implemented by the SQLite backend under `persistence/sqlite/authority/`): a 300-second TTL, holder-qualified release (`DELETE ... WHERE holder = ?`), and transparent reclaim of expired locks plus structured holders whose recorded PID is provably dead — so a crashed process cannot wedge the session, and PID reuse can never steal a live lease. On top of the lease, `agent/conversation_compression.py` adds a cancellation fence (`retain_compression_lock_until_worker_done()` / `release_cancelled_compression_lock()`) so a cancelled compressor cannot release the lease while a worker it spawned is still writing.
 
 ## 1.7 Provider Abstraction Layer
 
-Hermes supports 20+ LLM providers. The provider abstraction lives in `agent/` with per-provider adapters:
+Hermes supports dozens of LLM providers through bundled provider profiles and plugins. The provider abstraction lives in `agent/` with per-provider adapters:
 
 - `agent/anthropic_adapter.py`
 - `agent/bedrock_adapter.py`
-- `agent/gemini_native_adapter.py`
+- `plugins/model-providers/google/native_adapter.py` (Gemini and the former Solstice provider share one Google plugin)
 - `agent/vertex_adapter.py` (Google Vertex AI for Gemini, OAuth2)
 - `agent/codex_responses_adapter.py`
 - `agent/azure_identity_adapter.py`
@@ -255,7 +255,7 @@ When the user steers mid-turn (an interrupt with a new instruction) and the prov
 
 ### Persistence Lock
 
-Session persistence (`_commit_session_messages` and `_flush_messages_to_session_db`) now holds a per-agent `_session_persist_lock`. Close and turn-start persistence can run on separate CLI threads; without the lock, both could observe the same unmarked message dict and write duplicate durable rows. The lock is acquired as a critical section covering the scaffolding removal, session message assignment, JSONL save, and SQLite flush.
+Session persistence (`_flush_messages_to_session_db` and its unlocked helper) now holds a per-agent `_session_persist_lock`. Close and turn-start persistence can run on separate CLI threads; without the lock, both could observe the same unmarked message dict and write duplicate durable rows. The lock is acquired as a critical section covering the scaffolding removal, session message assignment, JSONL save, and SQLite flush.
 
 ### Multimodal Content Override
 

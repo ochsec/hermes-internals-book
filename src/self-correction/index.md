@@ -36,13 +36,17 @@ enum plus recovery hints (`retryable`, `should_compress`, `should_rotate_credent
 | `image_corrupt` | Provider cannot decode image bytes | Strip image and retry |
 | `model_not_found` | 404, "model not found", OpenRouter "no tool use" 404, Nous retired free-route 404 ("is no longer free") | Switch to fallback model (non-retryable) |
 | `upstream_blocked` | 403 from a WAF/CDN/proxy in front of the provider | Fallback model — key is healthy |
+| `region_blocked` | Provider region/territory policy 403 | Fallback to a provider that can serve the region |
 | `provider_policy_blocked` | Aggregator account data/privacy policy excluded the only endpoint ("no endpoints found matching your data policy") | Fallback model |
+| `data_policy_denied` | Connector result requires a no-training model and none serves it | Route to an eligible model |
+| `guardrail_blocked` | Provider-side prompt-injection guardrail rejected the payload | Change configuration/account setting; not a retryable key fault |
 | `model_entitlement` | Account cannot use the requested model (e.g. Codex entitlement 400) | Rotate credential (model-scoped), else fallback |
 | `incomplete_response` | Codex/Responses turn stuck emitting reasoning only after replay + nudge | Hand to a different provider |
 | `role_alternation` | Strict chat template rejected adjacent same-role messages | Merge same-role messages and retry |
 | `invalid_encrypted_content` | Responses replay blob rejected | Strip replay state and retry |
 | `multimodal_tool_content_unsupported` | Provider rejected list-type content in tool messages (e.g. Xiaomi MiMo) | Downgrade to text and retry |
 | `reasoning_mandatory` | Route rejects `reasoning: {enabled: false}` | Step effort up to the floor; don't send the disable again |
+| `reasoning_configuration` | Workspace refused the requested reasoning effort | Change configuration |
 | `content_policy_blocked` | Provider safety filter, MiniMax "new_sensitive" | Don't retry unchanged; inform user |
 | `format_error` | 400 bad request, status-less stream render errors ("error rendering", jinja) | Abort to fallback chain; callers with a sanitize step strip and retry |
 | `thinking_signature` | Anthropic thinking block signature invalid | Retry (provider-specific) |
@@ -170,7 +174,7 @@ them would let a cheap refusal feed the streak that fires a harder block later.
 
 ### Special Case: File Mutation Success
 
-`file_mutation_result_landed()` in `agent/tool_result_classification.py` returns True when
+`file_mutation_result_landed()` in `tools/results.py` returns True when
 a file mutation result **proves the write landed**: a `write_file` result containing
 `bytes_written`, or a `patch` result with `success: true`, and no `error` key. Such a
 result is **not** a failure for guardrail purposes, even if it carries warnings. This
@@ -196,16 +200,18 @@ Turn 3: Model calls terminal("git push origin main")
 The guardrails ensure this doesn't loop indefinitely (`agent/tool_guardrails.py`, defaults
 from `ToolCallGuardrailConfig`):
 - After 2 identical-argument failures, a warning is injected.
-- After 5 identical failures (if hard_stop_enabled — opt-in on interactive platforms,
-  default-on for unattended gateway/cron sessions), the call is blocked.
-- Same-tool failures with *different* arguments warn at 3 and halt the turn at 8.
+- After 5 identical failures, the repeated call is **steered** — refused without executing,
+  with a synthetic result, while the turn continues. This fires on every platform.
+- Same-tool failures with *different* arguments warn at 3 and halt the turn at 8; that
+  turn-level halt is opt-in on interactive platforms (`hard_stop_enabled`) and on by
+  default for unattended gateway/cron sessions.
 - An identical-call *streak* (same tool, same args, same result) and repeating multi-call
   **cycles** (A,B,A,B,... with identical args and results) are also detected — a cycle
   resets the consecutive streak but not the per-turn call history.
 - Per-turn `loop_caps` hard-ceiling `web_search` calls and subagent spawns regardless of
   `hard_stop_enabled`.
 
-On halt, the canonical decision is recorded as the turn's `halt_decision`, and byte-identical
+On halt, the canonical decision is recorded as the turn's `halt_decision`; a steer records its own decision without ending the turn. Byte-identical
 duplicate results from the 2nd repeat are replaced with a reference stub to save context.
 
 ## 4.5 Compression Failure Recovery
@@ -230,9 +236,9 @@ compaction. The recovery ladder:
 
 ### Fallback Streak and Summary-Model Benching
 
-`SessionDB` persists a `compression_fallback_streak` counter per session
+The session store persists a `compression_fallback_streak` counter per session
 (`get_compression_fallback_streak()` / `set_compression_fallback_streak()` in
-`hermes_state_compression.py`). Each time the LLM-driven compressor fails and the
+`persistence/conversation/lineage.py`, implemented in `persistence/sqlite/conversation/_store/compression.py`). Each time the LLM-driven compressor fails and the
 deterministic fallback summary commits, the streak increments; a healthy summary resets it
 to zero. The streak persists across compaction rotations (the parent row's streak carries
 into the fresh child row).

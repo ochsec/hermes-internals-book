@@ -1,6 +1,6 @@
 # Agent Spawning & Delegation
 
-Hermes can create additional agent instances to work in parallel. There are three distinct mechanisms for this: **subagent delegation** (`delegate_task`, implemented in `tools/delegate_tool*.py` and `tools/async_delegation.py`), **process spawning** (running a new `hermes` process), and the **kanban dispatcher** (gateway-driven worker spawning). This chapter explains all three, their isolation boundaries, and when each is used.
+Hermes can create additional agent instances to work in parallel. There are three distinct mechanisms for this: **subagent delegation** (`delegate_task`, exposed by `tools/delegate_task_tool.py` and implemented by the `agent/subagents/` package), **process spawning** (running a new `hermes` process), and the **kanban dispatcher** (gateway-driven worker spawning). This chapter explains all three, their isolation boundaries, and when each is used.
 
 ## 3.1 Three Mechanisms Compared
 
@@ -41,20 +41,29 @@ Top-level `delegate_task` calls always dispatch to the background rail: the call
 
 While children run, the same tool controls them: `action="list"` returns ids/goals/status/transcripts, `action="steer"` queues a course-correction into one child (`subagent_id` + `message`), and `action="stop"` ends one child early (a partial result still returns). Control actions run synchronously and bypass the pause gate, depth limit and async dispatch. New spawns can also be paused globally via the TUI (`p` in `/agents`) or the `delegation.pause` RPC.
 
+### Resumable and Continued Children
+
+Finished children are retained as **resumable subagent records** in the `resumable_subagents` table. `action="continue"` rebuilds a finished child from its retained route and conversation and starts it again on a follow-up message, returning the result like a fresh spawn. Records expire after `delegation.resumable_ttl_hours` (default 48), at most `max_resumable` (default 32) are retained, and a child can be addressed by its `subagent_id`. Opt-in `auto_resume` continues stopped children without a person, bounded by `auto_resume_deadline_minutes` (default 360).
+
+Two routing controls also shape a spawn:
+
+- `delegation.backend` selects the task-routing backend (`"default"` uses the keys below; plugin backends get their own `delegation.backends.<name>` settings and may add per-task route keys). A session uses the backend its `delegate_task` schema was built from; `/delegation ... --now` rebuilds the current session and takes effect on the next turn.
+- `delegation.gateway_mode` controls gateway delivery: `inline` joins children in the current turn, `background` returns handles, and `auto` (default) chooses inline where interim messages are off. `prefix_stagger_seconds` can make siblings wait for the first child's first chunk so they reuse the same prompt prefix; it is not a fixed delay between launches.
+
 ### Lifecycle
 
 1. **Parent sends goal + context** — The parent Hermes instance calls `delegate_task`. The goal becomes the child's first user turn, not part of its system prompt.
 2. **Child agent instantiated** — A new `AIAgent` is created with:
    - Isolated conversation history (an ephemeral, focused system prompt built from goal, context, workspace path and the project context files — AGENTS.md, CLAUDE.md, etc. — but never SOUL.md or the user's profile)
    - The parent's toolsets minus child-blocked tools (`DELEGATE_BLOCKED_TOOLS`: `delegate_task`, `clarify`, `memory`, `send_message`, `cronjob_manage`), stripped via whole-toolset removal plus one-tool deny toolsets so blocked names inside composite bundles still subtract. MCP toolsets are kept by default (`delegation.inherit_mcp_toolsets`, default true).
-   - Its own `IterationBudget` capped at `delegation.max_iterations` (default 250; caller-supplied values are ignored, config is authoritative)
-   - A dedicated child `SessionDB` handle so a background child's transcript survives the parent's lifecycle closing its own connection
+   - Its own `IterationBudget`, capped only when `delegation.max_iterations` is set (default `None` = unlimited; caller-supplied values are ignored, config is authoritative)
+   - A dedicated child persistence handle so a background child's transcript survives the parent's lifecycle closing its own connection
    - Non-interactive approval resolution: `delegation.subagent_auto_approve` (default false → auto-deny) because the parent TUI owns stdin
-3. **Child runs independently** — The child executes the loop until it returns text, hits its iteration budget, or crosses the inactivity cap (`delegation.child_timeout_seconds`, default off). A heartbeat monitor marks a child stale after 15 idle cycles (450 s) or 40 cycles stuck on one tool (1200 s); an in-flight model wait refreshes the activity clock, so slow models are not killed, and after a stale verdict the parent keeps polling for 2 s to collect a real result the child already wrote.
+3. **Child runs independently** — The child executes the loop until it returns text, hits its (optionally finite) iteration budget, or crosses the inactivity cap (`delegation.child_timeout_seconds`, default off). A heartbeat monitor marks a child stale after 15 idle cycles (450 s) or 40 cycles stuck on one tool (1200 s); an in-flight model wait refreshes the activity clock, so slow models are not killed, and after a stale verdict the parent keeps polling for 2 s to collect a real result the child already wrote.
 4. **Summary returned** — The child returns a condensed summary, trimmed to `min(dynamic headroom budget, delegation.max_summary_chars=24000)`; over-cap text spills to `~/.hermes/cache/delegation/` as head+tail with a `read_file` offset footer.
 5. **Parent resumes** — The summary re-enters as a new turn (or the tool result, in inline-join sessions).
 
-Asynchronously dispatched delegations (via the daemon pool in `tools/async_delegation.py`) extend the lifecycle with a **`finalizing`** transitional state and a **`stalling`** state. After the child completes but before the result is persisted to SQLite and published to the completion queue, the record's status flips to `finalizing` so process shutdown cannot kill a worker in that gap; `active_count()` counts all live states (`running`, `stalling`, `finalizing`) so capacity is not reclaimed prematurely. A single stale-monitor thread samples each dispatch's progress token every 30 s; a frozen child is interrupted and given a 120 s grace window to unwind via the normal finalize path before being force-finalized with a terminal `stalled` event (structured `stall_*` metadata attached).
+Asynchronously dispatched delegations (via the daemon pool in `agent/subagents/background.py`) extend the lifecycle with a **`finalizing`** transitional state and a **`stalling`** state. After the child completes but before the result is persisted to SQLite and published to the completion queue, the record's status flips to `finalizing` so process shutdown cannot kill a worker in that gap; `active_count()` counts all live states (`running`, `stalling`, `finalizing`) so capacity is not reclaimed prematurely. A single stale-monitor thread samples each dispatch's progress token every 30 s; a frozen child is interrupted and given a 120 s grace window to unwind via the normal finalize path before being force-finalized with a terminal `stalled` event (structured `stall_*` metadata attached).
 
 ### ACP Transport: Config-Pinned Only
 
@@ -84,12 +93,20 @@ delegation:
   request_overrides: {}        # per-child API kwargs (extra_body deep-merged 1 level)
   fallback_providers: null     # child fallback chain; null = inherit, [] = disable
   compression_threshold_tokens: 0   # optional absolute cap on a child's compaction trigger
-  max_iterations: 250
+  max_iterations: null           # null = unlimited; a positive int sets a finite cap
   max_concurrent_children: 10  # parallel batch limit AND background concurrency cap
   max_summary_chars: 24000
   child_timeout_seconds: 0     # inactivity cap; 0 = off
   reasoning_effort: ""         # empty = inherit parent
   independent_completions: false
+  gateway_mode: auto           # gateway: inline | background | auto
+  prefix_stagger_seconds: 0    # siblings wait for first chunk; 0 = off
+  backend: default             # delegation routing backend
+  backends: {}
+  resumable_ttl_hours: 48
+  max_resumable: 32
+  auto_resume: false
+  auto_resume_deadline_minutes: 360
   max_spawn_depth: 1           # 1 = flat, 2 = orchestrator→leaf, 3+ = deeper
   orchestrator_enabled: true
   oneshot_max_children: 2      # spawn budget for hermes chat -q / --oneshot runs
@@ -137,7 +154,7 @@ The `async_delegations` table stores the full lifecycle of each delegation:
 | `delivery_claim` | Current delivery claim token |
 | `delivery_claimed_at` | Timestamp when the current claim was made |
 
-The durable shape is owned by the canonical `SCHEMA_SQL` in `hermes_state_common.py`: opening the database runs `reconcile_state_schema(conn)`, which replays the idempotent DDL and reconciles columns declaratively. The module previously carried its own `CREATE TABLE` + `ALTER TABLE ADD COLUMN` list, which drifted from the canonical schema (same-name columns with different nullability depending on which authority touched the database first). A module-level `_DB_LOCK` still serializes writes within the process, but journal mode is owned by SessionDB — connections open with `wal=False` and apply durability barriers rather than forcing `PRAGMA journal_mode=WAL` from every short-lived connection. The database file gets owner-only (0600) hardening via `_secure_state_db_files`, and a replay must not resurrect a removed named profile's directory.
+The durable shape is owned by the canonical `SCHEMA_SQL` in `persistence/sqlite/_schema_ddl.py`: opening the database runs `reconcile_state_schema(conn)`, which replays the idempotent DDL and reconciles columns declaratively. The module previously carried its own `CREATE TABLE` + `ALTER TABLE ADD COLUMN` list, which drifted from the canonical schema (same-name columns with different nullability depending on which authority touched the database first). The durable API lives in `persistence/authority/coordination.py`, with the SQLite implementation under `persistence/sqlite/authority/`; a module-level lock still serializes writes within the process, but journal mode is owned by the storage layer — connections apply durability barriers rather than forcing `PRAGMA journal_mode=WAL` from every short-lived connection. The database file gets owner-only (0600) hardening via `_secure_state_db_files`, and a replay must not resurrect a removed named profile's directory.
 
 #### Dispatch Persistence
 
@@ -152,17 +169,17 @@ When the child agent finishes, `_persist_completion` updates the row with the co
 `recover_abandoned_delegations()` runs at process startup and whenever completions are restored. It scans for records in `running` or `finalizing` state whose owning process has disappeared — determined by checking whether `owner_pid` still exists and whether its current start time matches `owner_started_at`. Records whose owner is gone are marked `state='unknown'` with a synthetic completion event (`status: "unknown"`, `error: "Delegation owner exited before recording a terminal result; outcome unknown."`) and `delivery_state='pending'`, so the parent session is at least notified that the delegation's outcome is indeterminate rather than silently lost. Two refinements:
 
 - **Multi-child units** — children a batch had already recorded (`record_unit_child`) are replayed with their real results; the error text reports how many of the unit's children were recovered ("N/M child results recorded").
-- **Recovery diagnostics** — verbatim transcript tails of the dead owner's task transcripts and a git snapshot hint of the owner's cwd (from `tools/async_delegation_recovery_hints.py`) ride in the event, so the parent can continue or re-dispatch from the event alone instead of opening files.
+- **Recovery diagnostics** — verbatim transcript tails of the dead owner's task transcripts and a git snapshot hint of the owner's cwd (from `agent/subagents/recovery_hints.py`) ride in the event, so the parent can continue or re-dispatch from the event alone instead of opening files.
 
 #### Delivery Claiming
 
 When multiple gateway processes may compete to deliver the same completion, a claim-based protocol prevents duplicate delivery:
 
-- `claim_completion_delivery(delegation_id, claim_id)` — Atomically claims a pending completion. A claim succeeds only if `delivery_state='pending'` and no active claim exists (or the previous claim is older than 5 minutes — `_CLAIM_LEASE_S` — treating it as stale). Returns `True` if the claim was acquired.
+- `claim_completion_delivery(delegation_id, claim_id)` — Atomically claims a pending completion. A claim succeeds only if `delivery_state='pending'` and no active claim exists (or the previous claim is older than 5 minutes — `DELEGATION_CLAIM_STALE_SECONDS` — treating it as stale). Returns `True` if the claim was acquired.
 - `complete_completion_delivery(delegation_id, claim_id)` — Marks the completion as `delivered` and clears the claim. Only the consumer holding the matching `claim_id` can finalize delivery.
 - `release_completion_delivery(delegation_id, claim_id)` — Releases a failed delivery claim so another consumer may retry. Clears the claim if it matches and the delivery is still pending.
 - `defer_completion_delivery(delegation_id, claim_id)` — Backs off without consuming the row (the consumer is busy).
-- `drop_completion_delivery(delegation_id, claim_id)` — Terminally marks a completion `dropped`; after `_MAX_DELIVERY_ATTEMPTS = 8` failed attempts an unroutable row converges here automatically so it cannot retry forever.
+- `drop_completion_delivery(delegation_id, claim_id)` — Terminally marks a completion `dropped`; after `DELEGATION_MAX_DELIVERY_ATTEMPTS = 8` failed attempts an unroutable row converges here automatically so it cannot retry forever.
 - `mark_completion_delivered(delegation_id)` — Simpler unconditional acknowledge for paths that do not need claim-based competition.
 
 The event consumer path wraps these: `claim_event_delivery(evt, consumer)` generates a claim ID (`{consumer}:{pid}:{uuid}`) and calls `claim_completion_delivery`, returning the claim ID on success or `None` if the claim could not be acquired (or `""` for non-durable events that need no token). `complete_event_delivery(evt, claim_id)` and `release_event_delivery(evt, claim_id)` delegate to the corresponding SQLite operations. Legacy events created before durable dispatch are handled gracefully — if no row exists for the `delegation_id`, the claim is treated as successful so the event proceeds without blocking.
@@ -172,18 +189,18 @@ The event consumer path wraps these: `claim_event_delivery(evt, consumer)` gener
 `restore_undelivered_completions(target_queue)` is called at process startup to re-enqueue durable pending completions as fresh turns. It first calls `recover_abandoned_delegations()` to classify orphaned records, then selects all records where `state != 'running'` and `delivery_state='pending'` with a non-null `event_json`, ordered by `completed_at` then `delegation_id`, and puts each event onto the target queue. Two guards bound the replay:
 
 - **Ownership stamping** — Every restored event is stamped `restored=True` (in memory only). It came from a *previous* process, so drain paths without an ownership filter must leave it queued for a consumer that can positively prove ownership; otherwise a brand-new session would adopt a dead session's delegation results seconds after boot.
-- **Replay age** — Pending completions older than `_MAX_COMPLETION_REPLAY_AGE_S` (48 hours) are terminally dropped instead of re-running as a full-context turn nobody is waiting on.
+- **Replay age** — Pending completions older than `DELEGATION_REPLAY_MAX_AGE_SECONDS` (48 hours) are terminally dropped instead of re-running as a full-context turn nobody is waiting on.
 
-A periodic **orphan sweep** (`sweep_orphaned_completions`, at most once per `ORPHAN_SWEEP_INTERVAL_S = 30` per home) covers the gap a desktop reload leaves: a completion whose owner died while *this* process was already running would otherwise wait for the next restart. Rows just touched (under `_ORPHAN_STALE_S = 60` idle) are skipped. A consumer that discards its copy with the row still pending hands it back via `return_completion_offer` — the delivery claim stays the only thing that settles the row.
+A periodic **orphan sweep** (`sweep_orphaned_completions`, at most once per `ORPHAN_SWEEP_INTERVAL_S = 30` per home) covers the gap a desktop reload leaves: a completion whose owner died while *this* process was already running would otherwise wait for the next restart. Rows just touched (under `DELEGATION_ORPHAN_STALE_SECONDS = 60` idle) are skipped. A consumer that discards its copy with the row still pending hands it back via `return_completion_offer` — the delivery claim stays the only thing that settles the row.
 
 #### Retention Bounds
 
 Two constants bound the growth of the durable table:
 
-- `_DURABLE_RETENTION_SECONDS = 7 * 24 * 60 * 60` (7 days) — Records older than this with `delivery_state='delivered'` are deleted.
-- `_MAX_DURABLE_PENDING = 1000` — Maximum number of terminal records with `delivery_state='pending'`. Excess pending records are pruned oldest-first.
+- `DELEGATION_RETENTION_SECONDS = 7 * 24 * 60 * 60` (7 days) — Records older than this with `delivery_state='delivered'` are deleted.
+- `DELEGATION_MAX_DURABLE_PENDING = 1000` — Maximum number of terminal records with `delivery_state='pending'`. Excess pending records are pruned oldest-first.
 
-`_prune_durable_records()` runs after each dispatch. It first deletes delivered records past the retention window, then trims terminal records (those not in `running` or `finalizing`) to `_MAX_RETAINED_COMPLETED` (50), preferring delivered records for deletion (they sort first in the `ORDER BY CASE delivery_state WHEN 'delivered' THEN 0 ELSE 1 END` clause). Finally, if pending terminal records exceed `_MAX_DURABLE_PENDING`, the oldest are removed.
+`_prune_durable_records()` runs after each dispatch. It first deletes delivered records past the retention window, then trims terminal records (those not in `running` or `finalizing`) to `DELEGATION_MAX_RETAINED_TERMINAL` (50), preferring delivered records for deletion (they sort first in the `ORDER BY CASE delivery_state WHEN 'delivered' THEN 0 ELSE 1 END` clause). Finally, if pending terminal records exceed `DELEGATION_MAX_DURABLE_PENDING`, the oldest are removed.
 
 
 ## 3.3 Asynchronous Process Spawning
@@ -275,7 +292,7 @@ For durable multi-agent coordination, Hermes provides `kanban` — a SQLite-back
 
 1. Tasks are created on the board with `kanban_create`.
 2. The dispatcher (running inside the gateway, enumerating boards every tick) reclaims stale claims, promotes ready tasks, and can auto-decompose triage tasks into workgraphs before fanning out.
-3. Workers are spawned as fire-and-forget `hermes -p <profile> chat -q` subprocesses (`_default_spawn` in `hermes_cli/kanban_db_dispatch.py`) with the task environment pinned in their process env: `HERMES_KANBAN_TASK`, `HERMES_KANBAN_DB`, `HERMES_KANBAN_BOARD`, `HERMES_KANBAN_WORKSPACES_ROOT`, `HERMES_KANBAN_RUN_ID`/`CLAIM_LOCK`, `TERMINAL_CWD` (anchored on the task workspace), and `HERMES_SESSION_SOURCE=kanban`. Secrets are scrubbed to the assigned profile's scope, session-routing vars from the dispatching turn are stripped, and the marker `HERMES_DELEGATED_CHILD_CONTEXT` is explicitly removed — the spawn is the grant boundary.
+3. Workers are spawned as fire-and-forget `hermes -p <profile> chat -q` subprocesses (`_default_spawn` in `hermes_cli/kanban_db_dispatch.py`) with the task environment pinned in their process env: `HERMES_KANBAN_TASK`, `HERMES_KANBAN_DB`, `HERMES_KANBAN_BOARD`, `HERMES_KANBAN_WORKSPACES_ROOT`, `HERMES_KANBAN_RUN_ID`/`HERMES_KANBAN_CLAIM_LOCK`, `TERMINAL_CWD` (anchored on the task workspace), and `HERMES_SESSION_SOURCE=kanban`. Secrets are scrubbed to the assigned profile's scope, session-routing vars from the dispatching turn are stripped, and the marker `HERMES_DELEGATED_CHILD_CONTEXT` is explicitly removed — the spawn is the grant boundary.
 4. Workers see a focused `kanban_*` toolset to update task status. Lifecycle tools (`kanban_complete`, `kanban_block`, `kanban_schedule`, `kanban_request_review`, `kanban_request_changes`) require proof of run ownership (the worker's `HERMES_KANBAN_RUN_ID` must resolve, or the mutation is refused), and a worker may only mutate its own `HERMES_KANBAN_TASK` — a prompt-injected `task_id` for a sibling task is rejected. Board-routing tools (`kanban_list`, `kanban_unblock`) are hidden from task workers.
 5. A turn-end **stop guard** (`agent/kanban_stop.py`) nudges workers that narrate a next step without calling a terminal board tool — some models would otherwise exit "cleanly" (rc=0) and trip the dispatcher's protocol-violation breaker. The nudge fires only for the dispatcher-owned worker (in-process `delegate_task` children and cron turns inherit the env vars but own no board task) and after at most 2 attempts.
 6. A **circuit breaker** auto-blocks cards that keep failing: `kanban.failure_limit` (default 2) consecutive crashes trip it, terminal provider errors (revoked credential, missing model — a retry cannot heal them) trip immediately and stickily, and ≥3 identical crash fingerprints in one tick (systemic failure) trip at once.

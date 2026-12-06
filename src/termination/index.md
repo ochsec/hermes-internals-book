@@ -19,7 +19,7 @@ After the loop exits, `agent/turn_finalizer.py` (`finalize_turn`) performs post-
 
 ## 5.2 Iteration Budget Exhaustion
 
-Each agent instance carries an `IterationBudget` (`agent/iteration_budget.py`). The parent's cap is `agent.max_turns` in config — **null (unlimited) by default**, because a finite cap caused silent mid-task truncation; under the hood `AIAgent` defaults to `sys.maxsize`. Subagents get `delegation.max_iterations`, default **250** (raised from 50 by a config migration because 50 truncated substantial delegated work).
+Each agent instance carries an `IterationBudget` (`agent/iteration_budget.py`). The parent's cap is `agent.max_turns` in config — **null (unlimited) by default**, because a finite cap caused silent mid-task truncation; under the hood `AIAgent` defaults to `sys.maxsize`. Subagents resolve `delegation.max_iterations`, which is also **unlimited by default**: a positive integer sets a finite child budget. The old 250 default was removed because it truncated substantial delegated work.
 
 The budget is consumed once per loop iteration; the loop condition is
 
@@ -47,24 +47,24 @@ There is no fixed "low budget" threshold. The warning is **ratio-based and opt-i
 
 Separate from the iteration count, `agent.run_budget_seconds` (also `hermes chat --run-budget N`) bounds a turn in **wall-clock time**. At 80 % elapsed, a one-shot wrap-up notice is injected into the newest tool result ("Run time budget nearly exhausted. Stop new discovery/verification work now…"), and implicit provider stale-stream timeouts are capped to the remaining budget (`cap_to_run_budget`) so a watched stream cannot outlive the turn.
 
-## 5.3 Guardrail Halts
+## 5.3 Guardrail Steers and Halts
 
-The tool-loop guardrails (`agent/tool_guardrails.py`) are configured via `tool_loop_guardrails` in config. Hard stops are **opt-in on interactive platforms** (`hard_stop_enabled`, default false) and **default-on for unattended ones** (`non_interactive_hard_stop_enabled`, default true — gateway, cron, and other non-attended platforms auto-enable halts).
+The tool-loop guardrails (`agent/tool_guardrails.py`) are configured via `tool_loop_guardrails` in config. A **steer** refuses to execute a repeated call and returns a synthetic result without ending the turn; a **halt** ends the turn. Steers fire on every platform. The same-tool-failure turn halt is **opt-in on interactive platforms** (`hard_stop_enabled`, default false) and **default-on for unattended ones** (`non_interactive_hard_stop_enabled`, default true — gateway, cron, and other non-attended platforms).
 
-- **Exact failure halt** — Same tool + same args failed 5+ times (`exact_failure_block_after`; warning from the 2nd).
-- **Same tool failure halt** — Same tool failed 8+ times this turn (`same_tool_failure_halt_after`; warning from the 3rd).
-- **Idempotent no-progress halt** — A read-only tool returned the same result 5+ times (`no_progress_block_after`; warning from the 2nd).
+- **Exact failure steer** — Same tool + same args failed 5+ times (`exact_failure_block_after`; warning from the 2nd). The repeat is refused; the turn continues.
+- **Same tool failure halt** — Same tool failed 8+ times this turn with distinct argument signatures (`same_tool_failure_halt_after`; warning from the 3rd). This is the guardrail that ends the turn.
+- **Idempotent no-progress steer** — A read-only tool returned the same result 5+ times (`no_progress_block_after`; warning from the 2nd). The repeat is refused; the turn continues.
 
 Two tool sets shape these counts: *failure-tolerant* tools (`terminal`, `execute_code`, `web_extract`, …) treat a "failure" as normal work output, so only an exact-args replay or identical-result streak can halt them; a success on a *progress-reset* tool (`write_file`, `patch`, `terminal`, …) marks progress for every failing signature, so the next retry is a new experiment, not a replay.
 
 Two stall guards catch subtler loops:
 
-- **Identical-call streak** — the 3rd consecutive identical (tool, args, result) call fires a notice; with hard stops enabled it halts at `no_progress_block_after` laps. Repeated tools like `process_manage` are exempt.
+- **Identical-call streak** — the 3rd consecutive identical (tool, args, result) call fires a notice; at `no_progress_block_after` laps it produces a steer that refuses the repeat without ending the turn. Repeated tools like `process_manage` are exempt.
 - **Cycle detection** — repeating multi-call batches (A,B,A,B,… with identical args *and* results) defeat the streak counter, so the longest repeating cycle period (up to 4) is detected and reuses the same thresholds.
 
 Separately, `tool_loop_guardrails.loop_caps` are hard per-turn ceilings that **fire regardless of `hard_stop_enabled`**: `max_web_searches` (default 50) and `max_subagents` (default 50) count total calls, not repeats; `0` disables a cap.
 
-When a halt triggers, `ToolGuardrailDecision.action == "halt"` is recorded as the turn's halt decision. The tool round sees it, sets `turn_exit_reason = "guardrail_halt"`, appends the controlled halt response to the conversation (and streams it so SSE/TUI clients see the explanation rather than a crash), and breaks the loop. The finalizer attaches the decision as `result["guardrail"]` metadata.
+When a steer triggers, `ToolGuardrailDecision.action == "steer"` is attached to a synthetic tool result and the loop continues. When a halt triggers, `ToolGuardrailDecision.action == "halt"` is recorded as the turn's halt decision. The tool round sees it, sets `turn_exit_reason = "guardrail_halt"`, appends the controlled halt response to the conversation (and streams it so SSE/TUI clients see the explanation rather than a crash), and breaks the loop. The finalizer attaches the decision as `result["guardrail"]` metadata.
 
 ## 5.4 API Error Classification and Failover
 
@@ -87,7 +87,7 @@ One case ends a watched turn **at once**: on the Nous free tier with an attended
 The user can interrupt a running turn:
 
 - **CLI**: Ctrl-C sets the interrupt flag.
-- **Gateway**: Platform-specific cancel (e.g., Telegram stop button) — recorded as one of the typed interrupt reasons (`stop`, `reset`, `timeout`, `sse_disconnect`, `evicted`, `gateway_shutdown`, `gateway_restart`).
+- **Gateway**: Platform-specific cancel (e.g., Telegram stop button) — recorded with a typed user/gateway reason. Current gateway reasons include `Stop requested`, `Execution timed out (inactivity)`, and `Session ended while the turn was running`, with tool-facing reasons such as `gateway shutdown`; `agent/interrupt_control.py` also defines the user reasons `explicit stop requested`, `user sent a new message`, and `user interrupt`.
 - **ACP**: IDE stop command.
 
 The interrupt propagates via `tools.interrupt.set_interrupt()` (thread-targeted, through `agent/interrupt_control.py`). Between loop iterations and inside the interruptible API call, the flag is checked. If set during an API wait, the turn emits:
@@ -108,7 +108,7 @@ A session ends when:
 - **`hermes pause` (ESTOP)** — A sentinel file at `$HERMES_HOME/ESTOP` (`agent/estop.py`) makes the cron scheduler, kanban dispatcher, and new gateway turns skip work until `hermes resume`. In-flight work is never killed; a corrupt or empty sentinel still counts as engaged.
 - **Disk pressure** — `hermes sessions prune` hides old sessions via `prune_sessions`.
 
-Sessions are stored in SQLite through the `hermes_state_*` module family (`hermes_state.py` and its split-out schema/messages/sessions/compression layers), which manages session metadata, message history (role, content, timestamps, tool calls and results), and compression checkpoints.
+Sessions are stored in SQLite through the backend-neutral `persistence/` contracts and `persistence_assembly.open_persistence()`, with the SQLite implementation under `persistence/sqlite/`. The store manages session metadata, message history (role, content, timestamps, tool calls and results), and compression checkpoints; `hermes_state.py` is only a deprecated compatibility facade.
 
 ## 5.7 Cron Job Termination
 
@@ -123,7 +123,7 @@ Cron jobs (`cronjob` tool, `hermes cron`) have their own termination conditions:
 - **Interpreter shutdown** — Delivery and dispatch are skipped when the Python interpreter is shutting down to avoid errors during teardown.
 - **Gateway shutdown drain** — In-flight cron jobs are drained before the gateway kills workers, making the shutdown visible to cron work (a drain observer can even name which job is holding the gateway open). API-server shutdown also drains in-flight runs.
 - **Live one-shot preservation** — When the running-set check fails (e.g., a stale process lock), live one-shots are kept rather than dropped. This prevents a momentary race from silently discarding a scheduled job.
-- **SessionDB timeout from config** — The `SessionDB` init timeout is resolved from `config.yaml`, and the init is bounded so a hang can't wedge cron forever; a SessionDB whose constructor finishes after the timeout is closed up by a done-callback.
+- **Store-open timeout from config** — The profile store-open timeout is resolved from `config.yaml`, and the open is bounded so a hang can't wedge cron forever; a store whose constructor finishes after the timeout is closed up by a done-callback.
 - **Security** — The scheduler backstop fails closed when the validator errors, and `base_url` overrides that could exfiltrate provider credentials are blocked.
 - **TERMINAL_CWD isolation** — Each job gets an isolated working directory, and the `TERMINAL_CWD` lock is released even when the job body raises an exception.
 
@@ -132,7 +132,7 @@ Cron jobs (`cronjob` tool, `hermes cron`) have their own termination conditions:
 Delegated subagents terminate when:
 
 - They return text (task complete).
-- They hit their iteration budget (`delegation.max_iterations`, default 250).
+- They hit a finite iteration budget if `delegation.max_iterations` is set (default: unlimited).
 - They exceed the inactivity cap (`delegation.child_timeout_seconds`, default 0 = off) — the cap measures time with **no progress**, so a child waiting on a long completion keeps its window alive; only a frozen one is caught.
 - The parent is interrupted (cascading cancellation via `_attach_child`).
 - They throw an unhandled exception (error summary returned to parent).
@@ -156,6 +156,7 @@ Several mechanisms can *continue* a turn the model tried to end, or abort it in 
 - **Length-stop continuation** (`agent/turn_truncation.py`) — `finish_reason == "length"` responses are continued from the truncated tail: fragments are joined, commentary cut at a tool-call boundary is preserved, and a length stop carrying only side-channel reasoning is continued rather than dropped. A response truncated by the provider/router is never misreported as an output-length limit; a true window-filled stop ends the turn with `/compress` or `/new` guidance.
 - **Repetition guard** — A stop-path answer flagged as runaway repetition (`is_runaway_repetition`, gated on shape and length) is discarded instead of delivered.
 - **Stop gates** (`agent/turn_stop_gates.py`) — Three gates may turn a text answer into an interim row plus a synthetic nudge and continue the turn: verify-on-stop (the model tries to finish right after editing code without fresh evidence), the `pre_verify` plugin hook, and the kanban terminal-tool guard (§5.8). Each keeps the candidate answer as the budget-exhaustion fallback (`pending_verification_response`).
+- **Pre-LLM plugin veto** — A `pre_llm_call` hook can block before any inference request. The block message closes the transcript pair and finalizes the turn with exit reason `blocked_by_plugin_pre_llm_call`; the finalizer treats it as vetoed rather than as a model answer.
 - **Overflow recovery** (`agent/turn_overflow.py`) — 413/context-length errors compress and restart, defer softly, or end the turn with a typed result.
 - **Outer-loop error cap** — Exceptions that escape the inner retry/fallback machinery end the turn after 8 occurrences (`_MAX_OUTER_LOOP_ERRORS`), so one deterministic local bug cannot loop forever. A session whose transcript cannot be persisted halts immediately (`session_persistence_failed`); a compression window that cannot shrink ends the turn with `/new` guidance after one idle budget, not the full ceiling.
 

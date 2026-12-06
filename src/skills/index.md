@@ -34,8 +34,8 @@ The top of every `SKILL.md` begins with YAML frontmatter between triple-dash del
 ```yaml
 ---
 name: skill-name                 # Required. Max 64 chars.
-description: Brief description  # Required. Max 1024 chars (see the 60-char
-                                # system-prompt budget below).
+description: Brief description  # Required. Max 1024 chars (the index shows 60
+                                # by default; see §7 for the configurable width).
 version: 1.0.0                   # Optional
 license: MIT                     # Optional (agentskills.io compatible)
 platforms: [macos]               # Optional — restrict to host OS
@@ -170,7 +170,7 @@ Before replying, scan the skills below. If a skill matches or is even partially 
 </available_skills>
 ```
 
-The preamble instructs the model to load matching skills via `skill_view(name)`, err on the side of loading, fix broken skills with `skill_manage(action='patch')`, and offer to save new skills after difficult tasks. This keeps the system prompt small while ensuring the model knows what knowledge is available. Descriptions are truncated to a 60-character system-prompt budget (`SKILL_PROMPT_DESC_LIMIT`); skill authors are advised to front-load the trigger into the first ~57 characters.
+The preamble instructs the model to load matching skills via `skill_view(name)`, err on the side of loading, fix broken skills with `skill_manage(action='patch')`, and offer to save new skills after difficult tasks. This keeps the system prompt small while ensuring the model knows what knowledge is available. Descriptions are truncated to the system-prompt budget: 60 characters by default (`SKILL_PROMPT_DESC_LIMIT`). `skills.index_desc_limit` raises the per-profile width up to 1024 characters (60 is the floor), and the snapshot records the width it was built at. Skill authors should front-load the trigger into the first ~57 characters when using the default.
 
 In one-shot sessions (single query, no follow-up), the preamble swaps for a lighter `ONESHOT_SKILLS_LOAD_GUIDANCE` block — the index itself is unchanged — trimming the self-improvement footprint that an interactive session carries.
 
@@ -178,9 +178,9 @@ In one-shot sessions (single query, no follow-up), the preamble swaps for a ligh
 
 Building the index is I/O-bound. Hermes defends against repeated full scans with a two-layer cache:
 
-1. **In-process LRU** (`_SKILLS_PROMPT_CACHE`): Sized at 32 entries — one per profile × platform, so a gateway multiplexing a default profile and several bots doesn't thrash. The key carries `(skills_dir, extra_roots, available_tools, available_toolsets, platform_hint, disabled_set, compact_categories, oneshot_variant)`. The lock-protected OrderedDict is safe for concurrent gateway threads. Entries whose skills declare `requires_apps` skip the LRU: app presence is a host fact that changes without any `SKILL.md` changing, so those builds always re-evaluate.
+1. **In-process LRU** (`_SKILLS_PROMPT_CACHE`): Sized at 32 entries — one per profile × platform, so a gateway multiplexing a default profile and several bots doesn't thrash. The key carries `(skills_dir, extra_roots, available_tools, available_toolsets, platform_hint, disabled_set, compact_categories, oneshot_variant)` and the active `desc_limit`. The lock-protected OrderedDict is safe for concurrent gateway threads. Entries whose skills declare `requires_apps` skip the LRU: app presence is a host fact that changes without any `SKILL.md` changing, so those builds always re-evaluate.
 
-2. **Disk snapshot** (`.skills_prompt_snapshot.json`, version 4): A JSON file persisted under `HERMES_HOME` keyed by an mtime/size manifest of every `SKILL.md` and `DESCRIPTION.md`. Entries carry the skill name, category, frontmatter name, `rel` (the `SKILL.md` path relative to its root — needed for duplicate-name resolution), description, platforms, conditions, and `requires_apps`. On cold start, if the manifest matches the current filesystem, the snapshot is deserialized and the expensive scan is skipped entirely; older snapshot versions are rebuilt.
+2. **Disk snapshot** (`.skills_prompt_snapshot.json`, version 5): A JSON file persisted under `HERMES_HOME` keyed by a cache-version manifest of every `SKILL.md` and `DESCRIPTION.md` (stat signature plus an always-on content digest, so same-size in-place writes cannot pass as unchanged). The snapshot also records `desc_limit`, so changing `skills.index_desc_limit` rebuilds it. Entries carry the skill name, category, frontmatter name, `rel` (the `SKILL.md` path relative to its root — needed for duplicate-name resolution), description, platforms, conditions, and `requires_apps`. On cold start, if the manifest matches the current filesystem, the snapshot is deserialized and the expensive scan is skipped entirely; older snapshot versions are rebuilt.
 
 If both layers miss, the code walks the filesystem, builds manifest entries, and writes a fresh snapshot for the next process restart.
 
@@ -457,9 +457,9 @@ When the curator consolidates skill X into umbrella Y, any scheduled cron job th
 
 ### Skills Guard Scan Caching (`tools/skills_guard.py`)
 
-`scan_skill_cached()` provides attestation-bound scan caching for the skills security scanner (`SCANNER_VERSION = "skills-guard-v8"`). It computes a `full_content_hash()` — a canonical SHA-256 over relative paths and exact file bytes — and caches the scan result, by default in a `.scan-cache/` directory beside the skill (project-skill scans pass an explicit cache dir under `HERMES_HOME` instead, so nothing is written into a user checkout). On a cache hit where the bundle hash, scanner version, source, and source URL all match, the cached `ScanResult` is returned with its `scan_provenance` metadata (`fresh: False`). This avoids re-scanning unchanged skills on every load.
+`scan_skill_cached()` provides attestation-bound scan caching for the skills security scanner (`SCANNER_VERSION = "skills-guard-v17"`). It computes a `full_content_hash()` — a canonical SHA-256 over relative paths and exact file bytes — and caches the scan result, by default in a `.scan-cache/` directory beside the skill (project-skill scans pass an explicit cache dir under `HERMES_HOME` instead, so nothing is written into a user checkout). On a cache hit where the bundle hash, scanner version, source, and source URL all match, the cached `ScanResult` is returned with its `scan_provenance` metadata (`fresh: False`). This avoids re-scanning unchanged skills on every load.
 
-The scanner classifies sources into trust levels — `builtin` (never scanned), `trusted` (the openai/anthropics/huggingface/NVIDIA skills repos: caution allowed), `community` (any finding blocks), and `agent-created` (dangerous findings become an `ask` error instead of a silent block, but only when `skills.guard_agent_created` is on). `INSTALL_POLICY` maps (trust level × verdict) → allow/block, and `should_allow_install()` is the single decision point the hub install path uses.
+The scanner classifies sources into trust levels — `builtin` (never scanned), `trusted` (a configured set including openai/anthropics/huggingface/NVIDIA, W&B, Qdrant, Pinecone, Notion, Airtable, and Shopify skills repos: caution allowed), `community` (any finding blocks), and `agent-created` (dangerous findings become an `ask` error instead of a silent block, but only when `skills.guard_agent_created` is on). `INSTALL_POLICY` maps (trust level × verdict) → allow/block, and `should_allow_install()` is the single decision point the hub install path uses.
 
 ### Slash Command Collision Guard
 
@@ -624,7 +624,7 @@ Both operations refuse to act on:
 │ Layer 1 │ │ Layer 2  │ │  Cold Path │
 │ In-proc │ │  Disk    │ │ Filesystem │
 │  LRU    │ │ Snapshot │ │    Scan    │
-│ (32 max)│ │ JSON (v4)│ │ + manifest │
+│ (32 max)│ │ JSON (v5)│ │ + manifest │
 └─────────┘ └──────────┘ └────────────┘
 ```
 

@@ -10,7 +10,7 @@ Every supported provider is a `ProviderProfile` registered through `providers/ba
 |----------|-------|-----------|
 | Anthropic | `agent/anthropic_adapter.py` | Native tool format; `cache_control` prompt-caching markers (`anthropic_message_convert.py`); ordered thinking-replay markers so signed thinking blocks replay in order (`anthropic_thinking_replay.py`) |
 | OpenAI chat-completions | `agent/transports/chat_completions.py` | Standard function calling; shared transport for aggregators and custom `base_url`s |
-| Gemini | `agent/gemini_native_adapter.py` | Different tool schema; consecutive same-role contents merge (HTTP 400 otherwise); free-tier quota-error detection |
+| Gemini | `plugins/model-providers/google/native_adapter.py` | Different tool schema; consecutive same-role contents merge (HTTP 400 otherwise); free-tier quota-error detection |
 | Vertex AI | `agent/vertex_adapter.py` | Google Vertex AI for Gemini (OAuth2), IAM-based auth |
 | Bedrock | `agent/bedrock_adapter.py` | Converse API via boto3; IAM auth; streaming via `converse_stream`; Converse `cachePoint` prompt caching with refusal-retry; 1M-window sizing for the GPT-6 family and prefixed inference profiles |
 | Codex | `agent/codex_responses_adapter.py` | Responses API; SSE error frames; encrypted reasoning blobs sealed to the minting endpoint; commentary / `final_answer` message phases |
@@ -22,7 +22,7 @@ Every supported provider is a `ProviderProfile` registered through `providers/ba
 | Z.AI (GLM) | `plugins/model-providers/zai` | Overload adaptive backoff for the GLM-5.2 coding plan (429 code 1305), implemented in `agent/retry_utils.py` |
 | Tencent | Catalog profiles (`hermes_cli/models_catalog_static.py`) | Hy4 preview plus Hy3 via TokenHub (chat completions) and TokenPlan (Anthropic Messages) |
 | DeepInfra | `plugins/model-providers/deepinfra` | Provider-prefix aliases for model parsing |
-| Solstice | `plugins/model-providers/solstice` | OAuth PKCE through a Nous-portal broker; per-user-quota Gemini subscription; hidden from pickers until the user signs in by name |
+| Google (Gemini + Solstice) | `plugins/model-providers/google` | One bundled Google plugin with the native adapter, OAuth PKCE through a Nous-portal broker, and per-user-quota Gemini subscription handling; hidden from pickers until the user signs in by name |
 | Upstage Solar | `plugins/model-providers/upstage` | Top-level `reasoning_effort`; an unset reasoning config defaults reasoning **on** at `medium` (Solar's server default is off) |
 | vLLM / relays | Custom profiles | Token-based output-cap error parsing, live context limits from the endpoint |
 
@@ -90,8 +90,9 @@ Different models have different context lengths, and this dramatically affects b
 
 | Model Family | Context | Behavior at Limit |
 |--------------|---------|-------------------|
-| Claude | 200K (older) / 1M (Opus & Sonnet 4.6+, 5) | Rarely hits limit; long conversations feel coherent |
+| Claude | 200K (older) / 1M (Opus & Sonnet 4.6+, Opus 4.7, 5) | Rarely hits limit; long conversations feel coherent |
 | GPT-5.x | 400K–1.05M (Codex OAuth: 272K, 900K on eligible bases) | Hits limit on large codebases; compression fires |
+| GPT-6 / 6.1 | 1M–1.05M (Codex OAuth caps several routes at 272K) | Newest OpenAI family; generation-specific effort sets |
 | Gemini | 1M | Rarely limits, but tool use degrades near the end |
 | Kimi K3 | 1M (endpoint-scoped; K2.5 256K) | Rarely limits; the resolver guards against a stale 32K underreport |
 | GLM-5.2 / 5.3 | 1M / 1.31M | Rarely limits on the coding plan |
@@ -102,7 +103,7 @@ Different models have different context lengths, and this dramatically affects b
 
 ### Config Context-Length Short-Circuit
 
-When `model.context_length` is set explicitly in `config.yaml`, `_resolve_active_context_length()` (`model_tools.py`) short-circuits the OpenRouter `/models` probe at `get_model_context_length()` step 0. This means non-OpenRouter providers no longer pay the ~2–3 second OpenRouter fetch at every CLI startup just to discover the context window. The config value takes precedence when it is a positive integer; an on-disk metadata cache (avoids a ~200 ms probe) sits between the config override and the live resolver. For local Ollama servers, the live `num_ctx` wins over the GGUF's advertised window — only a local endpoint can honor it, so a stale override never admits a hosted model.
+When `model.context_length` is set explicitly in `config.yaml`, `_resolve_active_context_length()` (`tools/deferral.py`) short-circuits the OpenRouter `/models` probe at `get_model_context_length()` step 0. This means non-OpenRouter providers no longer pay the ~2–3 second OpenRouter fetch at every CLI startup just to discover the context window. The config value takes precedence when it is a positive integer; an on-disk metadata cache (avoids a ~200 ms probe) sits between the config override and the live resolver. For local Ollama servers, the live `num_ctx` wins over the GGUF's advertised window — only a local endpoint can honor it, so a stale override never admits a hosted model.
 
 ### vLLM Live Context Limits
 
@@ -116,7 +117,7 @@ Lower temperatures make tool calling more deterministic (good for structured out
 
 ## 6.7 Max Completion Tokens
 
-`utils.py::model_forces_max_completion_tokens()` detects OpenAI families (`gpt-4o`, `gpt-4.1`, `gpt-5`, `o1`, `o3`, `o4`) that reject `max_tokens` with an HTTP 400 `unsupported_parameter`, and the request is capped as `max_completion_tokens` instead. Gemini output caps get a separate treatment: `agent/transports/chat_completions.py` raises the cap when thinking tokens (billed against `max_tokens`) would otherwise exhaust it. When a model is forced to truncate, `agent/turn_truncation.py::boosted_output_cap()` bumps the ephemeral output cap and retries instead of dying on repeated over-cap errors.
+`agent/provider_route_hooks.py::model_forces_max_completion_tokens()` detects OpenAI families (`gpt-4o`, `gpt-4.1`, `gpt-5`, `o1`, `o3`, `o4`) that reject `max_tokens` with an HTTP 400 `unsupported_parameter`, and the request is capped as `max_completion_tokens` instead. Gemini output caps get a separate treatment: `agent/transports/chat_completions.py` raises the cap when thinking tokens (billed against `max_tokens`) would otherwise exhaust it. When a model is forced to truncate, `agent/turn_truncation.py::boosted_output_cap()` bumps the ephemeral output cap and retries instead of dying on repeated over-cap errors.
 
 ## 6.8 Provider-Specific Streaming
 
@@ -142,8 +143,8 @@ Swapping models mid-conversation (fallback) can cause "personality drift" — th
 
 | Model | Tool Adherence | Context | Streaming | Multimodal | Reasoning |
 |-------|---------------|---------|-----------|------------|-----------|
-| Claude (4.6+ / 5) | Excellent | 1M (200K older) | Native SSE | Yes | Signed thinking, clamped effort ladder |
-| GPT-5.5 / 5.6 | Very Good | 1.05M (272K–900K Codex OAuth) | Standard | Yes | Encrypted reasoning items; generation-specific effort sets |
+| Claude (4.6+ / 4.7 / 5) | Excellent | 1M (200K older) | Native SSE | Yes | Signed thinking, clamped effort ladder |
+| GPT-5.5 / 5.6 / GPT-6 / 6.1 | Very Good | 1.05M (272K–900K Codex OAuth) | Standard | Yes | Encrypted reasoning items; generation-specific effort sets |
 | Gemini 2.5/3.5 | Good | 1M+ | Non-standard | Yes | None visible |
 | Grok-4.5 / 4.6 | Good | 500K | Responses API | Yes | Effort allowlist: low/med/high (4.6 adds `xhigh`, both reject `none`) |
 | Kimi K3 | Good | 1M | Standard | No | Effort ladder low/high/max with positional quirks |
